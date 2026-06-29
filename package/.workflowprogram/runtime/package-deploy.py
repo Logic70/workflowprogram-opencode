@@ -26,6 +26,7 @@ from runtime_common import (  # noqa: E402
     REQUIRED_PACKAGE_COMMANDS,
     SCHEMA_VERSION,
     assess_target_workflow,
+    contract_fingerprint,
     default_bootstrap_cache_root,
     default_global_config_root,
     detect_package_layout,
@@ -473,6 +474,7 @@ def install_package(
 
     manifest = {
         "schema_version": SCHEMA_VERSION,
+        "contract_fingerprint": contract_fingerprint(),
         "installed_at": iso_now(),
         "mode": mode,
         "source_package_root": str(source_root),
@@ -618,11 +620,18 @@ def _project_package_install_status(install_root: Path) -> dict[str, Any]:
     runtime_root = _runtime_destination_root(install_root)
     validator_path = runtime_root / "validators" / "package_contract_validator.py"
     installed = manifest_path.is_file() and runtime_root.is_dir() and plugin_file.is_file()
+    manifest_loaded = isinstance(manifest, dict) and "error" not in manifest
+    manifest_fingerprint = manifest.get("contract_fingerprint") if isinstance(manifest, dict) else None
+    current_fingerprint = contract_fingerprint()
+    contract_drift = bool(manifest_loaded and manifest_fingerprint != current_fingerprint)
     return {
         "installed": installed,
         "manifest_path": str(manifest_path),
         "manifest_exists": manifest_path.is_file(),
         "manifest": manifest,
+        "contract_fingerprint": current_fingerprint,
+        "manifest_contract_fingerprint": manifest_fingerprint,
+        "contract_drift": contract_drift,
         "commands_dir": str(commands_dir),
         "agents_dir": str(agents_dir),
         "plugins_dir": str(plugins_dir),
@@ -653,9 +662,11 @@ def install_status(source_package_root: Path | None, mode: str, target_root: str
             if package_status["installed"]
             else "WorkflowProgram package is not installed in this project; run /wp-install before lifecycle commands."
         )
+        if package_status.get("contract_drift"):
+            summary = "WorkflowProgram package is installed but its contract fingerprint differs from the current runtime."
         return {
             "action": "status",
-            "verdict": "PASS" if package_status["installed"] else "WARN",
+            "verdict": "WARN" if package_status.get("contract_drift") else "PASS" if package_status["installed"] else "WARN",
             "summary": summary,
             "mode": mode,
             "source_package_root": str(source_root) if source_root else None,
@@ -665,6 +676,9 @@ def install_status(source_package_root: Path | None, mode: str, target_root: str
             "target_workflow_exists": target_status["target_workflow_exists"],
             "target_workflow_complete": target_status["target_workflow_complete"],
             "package_install_status": package_status,
+            "contract_fingerprint": package_status["contract_fingerprint"],
+            "manifest_contract_fingerprint": package_status["manifest_contract_fingerprint"],
+            "contract_drift": package_status["contract_drift"],
             "target_workflow_status": target_status,
             "commands_dir": package_status["commands_dir"],
             "plugins_dir": package_status["plugins_dir"],
@@ -705,9 +719,13 @@ def install_status(source_package_root: Path | None, mode: str, target_root: str
             "available": True,
         }
     source_root = source_package_root.resolve() if source_package_root else None
+    manifest_loaded = isinstance(manifest, dict) and "error" not in manifest
+    manifest_fingerprint = manifest.get("contract_fingerprint") if isinstance(manifest, dict) else None
+    current_fingerprint = contract_fingerprint()
+    contract_drift = bool(manifest_loaded and manifest_fingerprint != current_fingerprint)
     return {
         "action": "status",
-        "verdict": "PASS" if layout.runtime_root.exists() and layout.plugin_file.exists() else "WARN",
+        "verdict": "WARN" if contract_drift else "PASS" if layout.runtime_root.exists() and layout.plugin_file.exists() else "WARN",
         "mode": mode,
         "source_package_root": str(source_root) if source_root else None,
         "install_root": str(install_root),
@@ -723,6 +741,9 @@ def install_status(source_package_root: Path | None, mode: str, target_root: str
             else None
         ),
         "manifest": manifest,
+        "contract_fingerprint": current_fingerprint,
+        "manifest_contract_fingerprint": manifest_fingerprint,
+        "contract_drift": contract_drift,
         "validator": validator,
         "project_package_installed": bool(manifest),
         "target_workflow_exists": target_status["target_workflow_exists"],

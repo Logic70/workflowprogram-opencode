@@ -19,11 +19,14 @@ from runtime_common import (  # noqa: E402
     LOOP_EVENT_TYPES,
     MUTATING_PACKAGE_INTENTS,
     SCHEMA_VERSION,
+    STAGE_CONTRACT_VERSION,
+    contract_fingerprint,
     node_loop_enabled_nodes,
     read_json,
     read_jsonl,
     read_yaml,
     sha256_file,
+    stage_sequence_for_intent,
 )
 from error_codes import code_for, remediation_for  # noqa: E402
 
@@ -45,6 +48,7 @@ def validate_run_state(run_root: Path) -> dict[str, Any]:
     context_path = resolved / "context.json"
     state_path = resolved / "state.json"
     events_path = resolved / "events.jsonl"
+    stage_contract_path = resolved / "outputs" / "stage-contract.json"
     progress_root = resolved / "outputs" / "progress"
     stages_root = resolved / "outputs" / "stages"
     diagnostics_root = resolved / "outputs" / "diagnostics"
@@ -84,12 +88,37 @@ def validate_run_state(run_root: Path) -> dict[str, Any]:
     design_lineage_ok = True
     node_loop_evidence_ok = True
     change_policy_ok = True
+    stage_contract_ok = False
+    stage_contract_detail = f"stage_contract={stage_contract_path}"
     if context_path.is_file() and state_path.is_file() and events_path.is_file():
         context = read_json(context_path)
         state = read_json(state_path)
         events = read_jsonl(events_path)
         event_types = {str(event.get("type", "")).strip() for event in events if isinstance(event, dict)}
         intent = str(context.get("intent", "")).strip()
+        if stage_contract_path.is_file():
+            stage_contract = read_json(stage_contract_path)
+            expected_sequence = stage_sequence_for_intent(intent)
+            expected_pairs = {
+                (str(stage.get("slot", "")), str(stage.get("id", ""))) for stage in expected_sequence
+            }
+            observed_pairs = [
+                (str(event.get("stage_slot", "")), str(event.get("stage_id", "")))
+                for event in events
+                if isinstance(event, dict) and event.get("type") == "StageCompleted"
+            ]
+            observed_pairs_ok = all(pair in expected_pairs for pair in observed_pairs)
+            stage_contract_ok = (
+                stage_contract.get("schema_version") in {SCHEMA_VERSION, None}
+                and stage_contract.get("stage_contract_version") == STAGE_CONTRACT_VERSION
+                and stage_contract.get("intent") == intent
+                and stage_contract.get("stage_sequence") == expected_sequence
+                and stage_contract.get("contract_fingerprint") == contract_fingerprint()
+                and observed_pairs_ok
+            )
+            stage_contract_detail = (
+                f"intent={intent}; observed_pairs={observed_pairs}; expected_pairs={sorted(expected_pairs)}"
+            )
         schema_version_ok = state.get("schema_version") in {SCHEMA_VERSION, None}
         verdict_ok = state.get("verdict") in {"PASS", "WARN", "FAIL", "ENVIRONMENT-SKIP"}
         failure_kind = state.get("failure_kind")
@@ -417,6 +446,14 @@ def validate_run_state(run_root: Path) -> dict[str, Any]:
             change_policy_ok,
             "existing-workflow mutation intents must emit passing controlled change-policy evidence",
             "evidence_missing",
+        )
+    )
+    checks.append(
+        _check(
+            "RUN-16",
+            stage_contract_ok,
+            stage_contract_detail,
+            "schema_contract",
         )
     )
 

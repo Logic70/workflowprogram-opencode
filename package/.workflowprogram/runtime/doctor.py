@@ -22,6 +22,7 @@ if str(VALIDATORS_DIR) not in sys.path:
 
 from runtime_common import (  # noqa: E402
     PACKAGE_COMMAND_PREFIX,
+    contract_fingerprint,
     default_global_config_root,
     detect_package_layout,
 )
@@ -57,12 +58,29 @@ def _safe_relative(path: Path) -> str:
         return str(path)
 
 
+def _safe_exists(path: Path) -> tuple[bool, str | None]:
+    try:
+        return path.exists(), None
+    except OSError as exc:
+        return False, f"{type(exc).__name__}: {exc}"
+
+
 def _iter_files(root: Path, patterns: tuple[str, ...]) -> list[Path]:
-    if not root.exists():
+    exists, _ = _safe_exists(root)
+    if not exists:
         return []
     files: list[Path] = []
     for pattern in patterns:
-        files.extend(path for path in root.glob(pattern) if path.is_file())
+        try:
+            matches = root.glob(pattern)
+            for path in matches:
+                try:
+                    if path.is_file():
+                        files.append(path)
+                except OSError:
+                    continue
+        except OSError:
+            continue
     return sorted(set(files))
 
 
@@ -75,7 +93,7 @@ def _asset_inventory(package_root: Path, target_root: Path | None) -> dict[str, 
         roots.append({"kind": "project-opencode", "path": target / ".opencode", "owned": (target / ".opencode") == package_opencode})
         roots.append({"kind": "project-claude", "path": target / ".claude", "owned": False})
 
-    global_root = default_global_config_root().resolve()
+    global_root = default_global_config_root()
     roots.append({"kind": "global-opencode", "path": global_root, "owned": False})
     roots.append({"kind": "global-claude", "path": Path.home() / ".claude", "owned": False})
     roots.append({"kind": "oh-my-opencode", "path": global_root / "oh-my-opencode", "owned": False})
@@ -83,6 +101,7 @@ def _asset_inventory(package_root: Path, target_root: Path | None) -> dict[str, 
     inventory: list[dict[str, Any]] = []
     for item in roots:
         root = Path(item["path"])
+        exists, access_error = _safe_exists(root)
         commands = _iter_files(root, ("commands/*.md", ".opencode/commands/*.md"))
         agents = _iter_files(root, ("agents/*.md", ".opencode/agents/*.md"))
         skills = _iter_files(root, ("skills/*/SKILL.md", ".opencode/skills/*/SKILL.md", ".claude/skills/*/SKILL.md"))
@@ -91,7 +110,8 @@ def _asset_inventory(package_root: Path, target_root: Path | None) -> dict[str, 
             {
                 "kind": item["kind"],
                 "path": _safe_relative(root),
-                "exists": root.exists(),
+                "exists": exists,
+                "access_error": access_error,
                 "owned": item["owned"],
                 "commands": [path.stem for path in commands],
                 "agents": [path.stem for path in agents],
@@ -183,6 +203,18 @@ def run_doctor(package_root: Path, target_root: Path | None) -> dict[str, Any]:
     inventory = _asset_inventory(layout.package_root, target_root)
     shadowing_findings = _shadowing_findings(inventory)
     path_diagnostics = _path_diagnostics(layout.package_root, target_root)
+    install_manifest: dict[str, Any] | None = None
+    if layout.install_manifest.exists():
+        try:
+            install_manifest = json.loads(layout.install_manifest.read_text(encoding="utf-8"))
+        except Exception:
+            install_manifest = {"error": "manifest unreadable"}
+    manifest_loaded = isinstance(install_manifest, dict) and "error" not in install_manifest
+    manifest_contract_fingerprint = (
+        install_manifest.get("contract_fingerprint") if isinstance(install_manifest, dict) else None
+    )
+    current_contract_fingerprint = contract_fingerprint()
+    contract_drift = bool(manifest_loaded and manifest_contract_fingerprint != current_contract_fingerprint)
     external_sources_present = [
         source
         for source in inventory["sources"]
@@ -234,6 +266,15 @@ def run_doctor(package_root: Path, target_root: Path | None) -> dict[str, Any]:
             f"path_diagnostics={path_diagnostics}",
             "path_compatibility",
         ),
+        _check(
+            "DOC-13",
+            not contract_drift,
+            (
+                f"manifest_contract_fingerprint={manifest_contract_fingerprint}; "
+                f"current_contract_fingerprint={current_contract_fingerprint}"
+            ),
+            "package",
+        ),
     ]
     hard_fail = any(not check["passed"] for check in checks if check["id"] in {"DOC-01", "DOC-03", "DOC-04", "DOC-05", "DOC-06"})
     warn_only = any(not check["passed"] for check in checks) and not hard_fail
@@ -248,6 +289,9 @@ def run_doctor(package_root: Path, target_root: Path | None) -> dict[str, Any]:
         "namespace_shadowing": shadowing_findings,
         "opencode_version": opencode_version,
         "path_diagnostics": path_diagnostics,
+        "contract_fingerprint": current_contract_fingerprint,
+        "manifest_contract_fingerprint": manifest_contract_fingerprint,
+        "contract_drift": contract_drift,
         "package_validation": package_result,
         "exit_code": 0 if verdict != "FAIL" else 1,
     }

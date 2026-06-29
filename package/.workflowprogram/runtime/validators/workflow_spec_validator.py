@@ -24,6 +24,8 @@ from runtime_common import (  # noqa: E402
     PACKAGE_PLUGIN_ID,
     PRODUCT_INTENT_CONTRACT,
     SCHEMA_VERSION,
+    VALID_IMPLEMENTATION_PROFILES,
+    VALID_IMPLEMENTATION_STRATEGY_KINDS,
     VALID_RUNTIME_CAPABILITIES,
     derive_expected_target_files,
     node_loop_enabled_nodes,
@@ -58,6 +60,7 @@ REQUIRED_GENERATED_RUNTIME_KEYS = {
     "run_root_dir",
     "mode",
     "runtime_capabilities",
+    "implementation_strategy",
 }
 ALLOWED_TARGET_PLUGIN_HOOK_EVENTS = {"event", "tool.execute.before", "tool.execute.after"}
 VALID_LOOP_MODES = {"ralph"}
@@ -630,6 +633,67 @@ def validate_workflow_spec(spec_path: Path) -> dict[str, Any]:
         runtime_capability_errors.append(
             "generated_runtime_contract.runtime_capabilities must include node_loop_execution when nodes[*].loop_policy.enabled=true"
         )
+    strategy = (
+        generated_runtime_contract.get("implementation_strategy", {})
+        if isinstance(generated_runtime_contract.get("implementation_strategy"), dict)
+        else {}
+    )
+    strategy_errors: list[str] = []
+    strategy_kind = str(strategy.get("kind", "")).strip()
+    if strategy_kind not in VALID_IMPLEMENTATION_STRATEGY_KINDS:
+        strategy_errors.append(
+            f"generated_runtime_contract.implementation_strategy.kind must be one of {list(VALID_IMPLEMENTATION_STRATEGY_KINDS)}"
+        )
+    if not str(strategy.get("executor", "")).strip():
+        strategy_errors.append("generated_runtime_contract.implementation_strategy.executor is required")
+    node_actions = strategy.get("node_actions", [])
+    if not isinstance(node_actions, list):
+        strategy_errors.append("generated_runtime_contract.implementation_strategy.node_actions must be a list")
+        node_actions = []
+    action_node_ids = [
+        str(action.get("node_id", "")).strip()
+        for action in node_actions
+        if isinstance(action, dict) and str(action.get("node_id", "")).strip()
+    ]
+    missing_action_nodes = sorted(set(node_ids) - set(action_node_ids))
+    unknown_action_nodes = sorted(set(action_node_ids) - set(node_ids))
+    if missing_action_nodes:
+        strategy_errors.append(
+            f"generated_runtime_contract.implementation_strategy.node_actions missing nodes: {missing_action_nodes}"
+        )
+    if unknown_action_nodes:
+        strategy_errors.append(
+            f"generated_runtime_contract.implementation_strategy.node_actions reference unknown nodes: {unknown_action_nodes}"
+        )
+    for index, action in enumerate(node_actions):
+        prefix = f"generated_runtime_contract.implementation_strategy.node_actions[{index}]"
+        if not isinstance(action, dict):
+            strategy_errors.append(f"{prefix} must be an object")
+            continue
+        action_type = str(action.get("action_type", "")).strip()
+        if action_type not in {"state_transition", "profile_step"}:
+            strategy_errors.append(f"{prefix}.action_type is unsupported: {action_type}")
+        evidence_outputs = action.get("evidence_outputs", [])
+        if not isinstance(evidence_outputs, list) or not evidence_outputs:
+            strategy_errors.append(f"{prefix}.evidence_outputs must be a non-empty list")
+        elif any(not _safe_relative_path(str(item)) for item in evidence_outputs):
+            strategy_errors.append(f"{prefix}.evidence_outputs must contain safe relative paths")
+    if strategy_kind == "profile":
+        profile = str(strategy.get("profile", "")).strip()
+        if profile not in VALID_IMPLEMENTATION_PROFILES:
+            strategy_errors.append(
+                f"generated_runtime_contract.implementation_strategy.profile must be one of {list(VALID_IMPLEMENTATION_PROFILES)}"
+            )
+        if any(
+            isinstance(action, dict) and str(action.get("action_type", "")).strip() != "profile_step"
+            for action in node_actions
+        ):
+            strategy_errors.append("profile strategy node_actions must all use action_type=profile_step")
+    if strategy_kind == "state_machine" and any(
+        isinstance(action, dict) and str(action.get("action_type", "")).strip() == "profile_step"
+        for action in node_actions
+    ):
+        strategy_errors.append("state_machine strategy cannot use profile_step actions")
     deliverables = derive_expected_target_files(spec)
     deliverables_ok = (
         set(REQUIRED_GENERATED_RUNTIME_KEYS).issubset(set(generated_runtime_contract.keys()))
@@ -647,8 +711,11 @@ def validate_workflow_spec(spec_path: Path) -> dict[str, Any]:
     checks.append(
         _check(
             "SPEC-20",
-            not runtime_capability_errors,
-            f"runtime_capabilities={normalized_capabilities} errors={runtime_capability_errors}",
+            not runtime_capability_errors and not strategy_errors,
+            (
+                f"runtime_capabilities={normalized_capabilities} "
+                f"strategy_kind={strategy_kind} errors={runtime_capability_errors + strategy_errors}"
+            ),
             "design",
         )
     )

@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -15,6 +16,9 @@ if str(RUNTIME_DIR) not in sys.path:
     sys.path.insert(0, str(RUNTIME_DIR))
 
 from runtime_common import SUPPORTED_PACKAGE_INTENTS
+
+
+EMIT_PROGRESS_ENV = "WORKFLOWPROGRAM_EMIT_PROGRESS"
 
 
 def _load_runner_module():
@@ -88,14 +92,36 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _normalise_package_root(package_root: Path, target_root: Path) -> Path:
+    """Recover from host-model commands that pass <target>/.workflowprogram/package."""
+    try:
+        package_resolved = package_root.resolve()
+        target_resolved = target_root.resolve()
+    except OSError:
+        return package_root
+    deployed_package_root = target_resolved / ".workflowprogram" / "package"
+    if package_resolved == deployed_package_root:
+        return target_resolved
+    if (
+        package_resolved.name == "package"
+        and package_resolved.parent.name == ".workflowprogram"
+        and package_resolved.parent.parent == target_resolved
+    ):
+        return target_resolved
+    return package_root
+
+
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
     runner_module = _load_runner_module()
+    package_root = _normalise_package_root(Path(args.package_root), Path(args.target_root))
+    if not args.json:
+        os.environ[EMIT_PROGRESS_ENV] = "1"
 
     result = runner_module.run_intent(
         intent=args.intent,
-        package_root=Path(args.package_root),
+        package_root=package_root,
         target_root=Path(args.target_root),
         user_arguments=args.user_arguments,
         ai_evidence=args.ai_evidence,

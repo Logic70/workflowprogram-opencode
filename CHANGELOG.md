@@ -22,8 +22,19 @@
 - change-policy evidence under `RUN_ROOT/outputs/change-policy/` and S5/run-state validation
 - entry exposure contract: `/wp-orchestrate` is the recommended natural-language entry while direct `/wp-*` commands remain expert entries
 - package contract checks for entry strategy and controlled-change command documentation
+- explicit per-intent `stage_sequence` contracts in `PRODUCT_INTENT_CONTRACT`
+- run-stage contract evidence at `RUN_ROOT/outputs/stage-contract.json`
+- install manifest `contract_fingerprint` and drift reporting in status, doctor, and package validation
+- runtime contract regression checks for stage sequence evidence and stale installed package detection
+- user-visible non-JSON runtime stage progress lines such as `[S1/6 clarify] PASS`
+- target bundle validator check `TGT-12` to reject old placeholder, dry-run-only, or missing implementation-strategy target runtimes
+- generated target runtime implementation strategy contract with generic `state_machine` execution and explicit opt-in profiles such as `disk_cleanup`
 
 ### Changed
 
+- Project-local `/wp-develop` now normalizes accidental `--package-root <target>/.workflowprogram/package` inputs back to the target root.
+- `/wp-develop` prompt rules now distinguish pre-runtime model clarification from runtime S1 evidence generation.
+- Develop readback parsing now accepts both canonical `readback` / `readback_confirmation` and plural `readback_confirmations` aliases.
+- Generated target runtime wrappers now delegate to a real target runner with explicit modes: `dry-run`, generic `run`, and profile-specific modes such as `scan` and guarded `execute`.
 - Host integration smoke now treats OpenCode native invocation timeouts as `ENVIRONMENT-SKIP` instead of product failure when package structure checks passed.
-- Local CI now runs design-flow and change-policy regression checks before build and smoke validation.
+- Local CI now runs design-flow, doctor inventory, change-policy, and runtime-contract regression checks before build and smoke validation.

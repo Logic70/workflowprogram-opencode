@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -17,9 +18,34 @@ ROOT = Path(__file__).resolve().parents[1]
 ENTRY = ROOT / "package" / ".workflowprogram" / "runtime" / "workflow-entry.py"
 PACKAGE_ROOT = ROOT / "package"
 SPEC_VALIDATOR = PACKAGE_ROOT / ".workflowprogram" / "runtime" / "validators" / "workflow_spec_validator.py"
+REQUIRED_CLARIFICATION_LENSES = (
+    "purpose",
+    "object_model",
+    "process_model",
+    "decision_model",
+    "evidence_model",
+    "acceptance_model",
+    "boundary_model",
+)
 
 
-def run_entry(target: Path, args: list[str], expect_code: int = 0) -> dict[str, Any]:
+def isolated_env(target: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = {"OPENCODE_CONFIG_DIR": str(target / ".test-opencode-config")}
+    if extra:
+        env.update(extra)
+    return env
+
+
+def template_fixture_env(target: Path) -> dict[str, str]:
+    return isolated_env(target, {"WORKFLOWPROGRAM_ALLOW_TEMPLATE_FALLBACK_FIXTURE": "1"})
+
+
+def run_entry(
+    target: Path,
+    args: list[str],
+    expect_code: int = 0,
+    env: dict[str, str] | None = None,
+) -> dict[str, Any]:
     command = [
         sys.executable,
         str(ENTRY),
@@ -31,7 +57,10 @@ def run_entry(target: Path, args: list[str], expect_code: int = 0) -> dict[str, 
         *args,
         "--json",
     ]
-    completed = subprocess.run(command, cwd=str(ROOT), text=True, capture_output=True)
+    process_env = os.environ.copy()
+    if env:
+        process_env.update(env)
+    completed = subprocess.run(command, cwd=str(ROOT), text=True, capture_output=True, env=process_env)
     if completed.returncode != expect_code:
         raise AssertionError(
             f"expected exit {expect_code}, got {completed.returncode}\nSTDOUT:\n{completed.stdout}\nSTDERR:\n{completed.stderr}"
@@ -48,6 +77,7 @@ def assert_no_design_write_without_confirmation() -> None:
         result = run_entry(
             target,
             ["--user-arguments", "Design a broad reverse engineering workflow"],
+            env=isolated_env(target),
         )
         if result["verdict"] != "WARN":
             raise AssertionError(f"expected WARN, got {result['verdict']}")
@@ -66,6 +96,7 @@ def assert_plugin_hook_independent_from_cli() -> None:
                 "--confirmed",
                 "--allow-template-fallback",
             ],
+            env=template_fixture_env(target),
         )
         if result["validation"]["verdict"] != "PASS":
             raise AssertionError("plugin-only fallback validation did not pass")
@@ -92,6 +123,7 @@ def assert_self_iteration_is_selected_by_graph() -> None:
                 "--confirmed",
                 "--allow-template-fallback",
             ],
+            env=template_fixture_env(target),
         )
         if result["validation"]["verdict"] != "PASS":
             raise AssertionError("self-iteration fallback validation did not pass")
@@ -115,6 +147,7 @@ def assert_design_lineage_and_node_loop_evidence() -> None:
                 "--confirmed",
                 "--allow-template-fallback",
             ],
+            env=template_fixture_env(target),
         )
         if result["validation"]["verdict"] != "PASS":
             raise AssertionError("lineage and node-loop fallback validation did not pass")
@@ -178,6 +211,7 @@ def assert_loop_policy_requires_runtime_capability() -> None:
                 "--confirmed",
                 "--allow-template-fallback",
             ],
+            env=template_fixture_env(target),
         )
         spec_path = target / ".workflowprogram" / "design" / "workflow-spec.yaml"
         spec = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
@@ -261,23 +295,230 @@ def assert_ai_evidence_does_not_bypass_spec() -> None:
                 "agent said ok",
                 "--confirmed",
             ],
+            env=isolated_env(target),
         )
         if result["verdict"] not in {"WARN", "FAIL"}:
             raise AssertionError(f"expected non-PASS, got {result['verdict']}")
-        if "workflow-spec.yaml is required" not in result["summary"]:
+        if "accepted workflow-spec.yaml" not in result["summary"]:
             raise AssertionError(f"unexpected failure summary: {result['summary']}")
         if (target / ".workflowprogram" / "design" / "workflow-spec.yaml").exists():
             raise AssertionError("ai-evidence-only run wrote workflow-spec.yaml")
 
 
+def accepted_clarification_evidence() -> dict[str, Any]:
+    lens_answers = {
+        "purpose": "Generate a target workflow that classifies incoming files and returns a validation-backed handoff.",
+        "object_model": "Inputs are file paths and project context; outputs are triage decisions, runtime state, events, and reports.",
+        "process_model": "Normalize request, inspect files, classify risk, validate outputs, and record lessons in a bounded graph.",
+        "decision_model": "Branch on missing input, unsupported file type, validation failure, and accepted warning conditions.",
+        "evidence_model": "Require context.json, state.json, events.jsonl, validation-summary.json, and s5-judge.json.",
+        "acceptance_model": "Cover successful triage, invalid input rejection, managed-write conflict, and environment skip behavior.",
+        "boundary_model": "Write only declared WorkflowProgram and OpenCode assets and fail fast on unmanaged paths.",
+    }
+    return {
+        "method": "requirement-logic-interview",
+        "rounds": 2,
+        "readback_confirmed": True,
+        "mode": "accepted_readback",
+        "summary": "Seven requirement lenses and target graph readback were accepted before generation.",
+        "lens_answers": lens_answers,
+        "readback": {
+            "nodes_confirmed": True,
+            "edges_confirmed": True,
+            "shared_context_confirmed": True,
+            "enabled_capabilities_confirmed": True,
+            "disabled_capabilities_confirmed": True,
+            "files_to_write_confirmed": True,
+        },
+    }
+
+
+def generate_template_fixture(authoring_target: Path) -> tuple[dict[str, Any], str]:
+    result = run_entry(
+        authoring_target,
+        [
+            "--user-arguments",
+            "Design a file triage workflow --emit-target-command --command-name file-triage --complexity M",
+            "--confirmed",
+            "--allow-template-fallback",
+        ],
+        env=template_fixture_env(authoring_target),
+    )
+    if result["validation"]["verdict"] != "PASS":
+        raise AssertionError(f"template fixture generation failed: {result}")
+    spec_path = authoring_target / ".workflowprogram" / "design" / "workflow-spec.yaml"
+    draft_path = authoring_target / ".workflowprogram" / "design" / "workflow-spec.md"
+    return yaml.safe_load(spec_path.read_text(encoding="utf-8")), draft_path.read_text(encoding="utf-8")
+
+
+def write_accepted_inputs(base: Path, *, include_clarification: bool) -> tuple[Path, Path]:
+    authoring_target = base / "authoring"
+    spec, draft_text = generate_template_fixture(authoring_target)
+    spec.setdefault("meta", {})
+    if include_clarification:
+        spec["meta"]["clarification"] = accepted_clarification_evidence()
+    else:
+        spec["meta"].pop("clarification", None)
+    spec_path = base / "accepted-workflow-spec.yaml"
+    draft_path = base / "accepted-workflow-spec.md"
+    spec_path.write_text(yaml.safe_dump(spec, sort_keys=False), encoding="utf-8")
+    draft_path.write_text(draft_text, encoding="utf-8")
+    return spec_path, draft_path
+
+
+def assert_confirmed_template_fallback_without_fixture_is_blocked() -> None:
+    with tempfile.TemporaryDirectory(prefix="wp-template-fallback-gate-") as tmp:
+        target = Path(tmp)
+        result = run_entry(
+            target,
+            [
+                "--user-arguments",
+                "Design a workflow --complexity M",
+                "--confirmed",
+                "--allow-template-fallback",
+            ],
+            env=isolated_env(target),
+        )
+        if result["verdict"] not in {"WARN", "FAIL"}:
+            raise AssertionError(f"expected blocked template fallback, got {result['verdict']}")
+        if (target / ".workflowprogram" / "design" / "workflow-spec.yaml").exists():
+            raise AssertionError("template fallback without fixture gate wrote workflow-spec.yaml")
+
+
+def assert_accepted_spec_missing_clarification_is_blocked() -> None:
+    with tempfile.TemporaryDirectory(prefix="wp-accepted-no-clarification-") as tmp:
+        base = Path(tmp)
+        spec_path, draft_path = write_accepted_inputs(base, include_clarification=False)
+        target = base / "target"
+        result = run_entry(
+            target,
+            [
+                "--user-arguments",
+                "Design a file triage workflow",
+                "--confirmed",
+                "--spec",
+                str(spec_path),
+                "--draft",
+                str(draft_path),
+            ],
+            env=isolated_env(target),
+        )
+        if result["verdict"] not in {"WARN", "FAIL"}:
+            raise AssertionError(f"accepted spec without clarification passed: {result}")
+        if (target / ".workflowprogram" / "design" / "workflow-spec.yaml").exists():
+            raise AssertionError("accepted spec without clarification wrote target workflow assets")
+
+
+def assert_accepted_spec_with_clarification_generates_workflow() -> None:
+    with tempfile.TemporaryDirectory(prefix="wp-accepted-with-clarification-") as tmp:
+        base = Path(tmp)
+        spec_path, draft_path = write_accepted_inputs(base, include_clarification=True)
+        target = base / "target"
+        result = run_entry(
+            target,
+            [
+                "--user-arguments",
+                "Design a file triage workflow",
+                "--confirmed",
+                "--spec",
+                str(spec_path),
+                "--draft",
+                str(draft_path),
+            ],
+            env=isolated_env(target),
+        )
+        if result["verdict"] != "PASS":
+            raise AssertionError(f"accepted spec with clarification did not pass: {result}")
+        spec = yaml.safe_load((target / ".workflowprogram" / "design" / "workflow-spec.yaml").read_text(encoding="utf-8"))
+        clarification = spec.get("meta", {}).get("clarification", {})
+        if not set(REQUIRED_CLARIFICATION_LENSES).issubset(set(clarification.get("lens_answers", {}).keys())):
+            raise AssertionError(f"accepted clarification evidence was not preserved: {clarification}")
+        if not (target / ".opencode" / "commands" / "file-triage.md").is_file():
+            raise AssertionError("accepted spec did not generate declared target command")
+        passed_checks = {check.get("name") for check in result["judge"].get("checks", []) if check.get("status") == "PASS"}
+        if "requirement_logic_answers_present" not in passed_checks:
+            raise AssertionError(f"S5 did not verify answered requirement lenses: {result['judge']}")
+
+
+def assert_accepted_spec_accepts_readback_confirmation_alias() -> None:
+    with tempfile.TemporaryDirectory(prefix="wp-accepted-readback-alias-") as tmp:
+        base = Path(tmp)
+        spec_path, draft_path = write_accepted_inputs(base, include_clarification=True)
+        spec = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+        clarification = spec["meta"]["clarification"]
+        clarification["readback_confirmation"] = clarification.pop("readback")
+        spec_path.write_text(yaml.safe_dump(spec, sort_keys=False), encoding="utf-8")
+        target = base / "target"
+        result = run_entry(
+            target,
+            [
+                "--user-arguments",
+                "Design a file triage workflow",
+                "--confirmed",
+                "--spec",
+                str(spec_path),
+                "--draft",
+                str(draft_path),
+            ],
+            env=isolated_env(target),
+        )
+        if result["verdict"] != "PASS":
+            raise AssertionError(f"readback_confirmation alias was rejected: {result}")
+        passed_checks = {check.get("name") for check in result["judge"].get("checks", []) if check.get("status") == "PASS"}
+        if "requirement_logic_readback_confirmed" not in passed_checks:
+            raise AssertionError(f"S5 did not verify readback alias evidence: {result['judge']}")
+
+
+def assert_accepted_spec_accepts_plural_readback_confirmations() -> None:
+    with tempfile.TemporaryDirectory(prefix="wp-accepted-readback-plural-") as tmp:
+        base = Path(tmp)
+        spec_path, draft_path = write_accepted_inputs(base, include_clarification=True)
+        spec = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+        clarification = spec["meta"]["clarification"]
+        clarification.pop("readback", None)
+        clarification["readback_confirmations"] = {
+            "nodes": True,
+            "edges": True,
+            "shared_context": True,
+            "enabled_capabilities": True,
+            "disabled_capabilities": True,
+            "files_to_write": True,
+        }
+        spec_path.write_text(yaml.safe_dump(spec, sort_keys=False), encoding="utf-8")
+        target = base / "target"
+        result = run_entry(
+            target,
+            [
+                "--user-arguments",
+                "Design a file triage workflow",
+                "--confirmed",
+                "--spec",
+                str(spec_path),
+                "--draft",
+                str(draft_path),
+            ],
+            env=isolated_env(target),
+        )
+        if result["verdict"] != "PASS":
+            raise AssertionError(f"readback_confirmations alias was rejected: {result}")
+        passed_checks = {check.get("name") for check in result["judge"].get("checks", []) if check.get("status") == "PASS"}
+        if "requirement_logic_readback_confirmed" not in passed_checks:
+            raise AssertionError(f"S5 did not verify plural readback evidence: {result['judge']}")
+
+
 def main() -> int:
     assert_no_design_write_without_confirmation()
+    assert_confirmed_template_fallback_without_fixture_is_blocked()
     assert_plugin_hook_independent_from_cli()
     assert_self_iteration_is_selected_by_graph()
     assert_design_lineage_and_node_loop_evidence()
     assert_loop_policy_requires_runtime_capability()
     assert_requirement_logic_validators_reject_shallow_draft()
     assert_ai_evidence_does_not_bypass_spec()
+    assert_accepted_spec_missing_clarification_is_blocked()
+    assert_accepted_spec_with_clarification_generates_workflow()
+    assert_accepted_spec_accepts_readback_confirmation_alias()
+    assert_accepted_spec_accepts_plural_readback_confirmations()
     print("design flow runtime regression checks passed")
     return 0
 

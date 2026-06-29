@@ -19,6 +19,8 @@ from runtime_common import (  # noqa: E402
     PACKAGE_PLUGIN_FILE,
     PACKAGE_PLUGIN_ID,
     SCHEMA_VERSION,
+    VALID_IMPLEMENTATION_PROFILES,
+    VALID_IMPLEMENTATION_STRATEGY_KINDS,
     derive_expected_target_files,
     read_json,
     read_yaml,
@@ -236,6 +238,83 @@ def validate_target_bundle(target_root: Path) -> dict[str, Any]:
             runtime_wrapper_ok,
             f"runtime_wrapper_files={runtime_wrapper_files}",
             "bundle_structure",
+        )
+    )
+    entry_script = generated_runtime.get("entry_script")
+    runner_script = generated_runtime.get("runner_script")
+    entry_path = resolved / str(entry_script) if isinstance(entry_script, str) else None
+    runner_path = resolved / str(runner_script) if isinstance(runner_script, str) else None
+    runtime_manifest_rel = generated_runtime.get("runtime_manifest")
+    runtime_manifest_path = (
+        resolved / str(runtime_manifest_rel)
+        if isinstance(runtime_manifest_rel, str)
+        else None
+    )
+    entry_content = entry_path.read_text(encoding="utf-8") if entry_path and entry_path.is_file() else ""
+    runner_content = runner_path.read_text(encoding="utf-8") if runner_path and runner_path.is_file() else ""
+    runtime_manifest = (
+        read_json(runtime_manifest_path)
+        if runtime_manifest_path and runtime_manifest_path.is_file()
+        else {}
+    )
+    implementation_strategy = (
+        generated_runtime.get("implementation_strategy", {})
+        if isinstance(generated_runtime.get("implementation_strategy"), dict)
+        else {}
+    )
+    manifest_strategy = (
+        runtime_manifest.get("implementation_strategy", {})
+        if isinstance(runtime_manifest.get("implementation_strategy"), dict)
+        else {}
+    )
+    strategy_kind = str(implementation_strategy.get("kind", "")).strip()
+    strategy_profile = str(implementation_strategy.get("profile", "")).strip()
+    node_actions = (
+        implementation_strategy.get("node_actions", [])
+        if isinstance(implementation_strategy.get("node_actions"), list)
+        else []
+    )
+    strategy_errors: list[str] = []
+    if strategy_kind not in VALID_IMPLEMENTATION_STRATEGY_KINDS:
+        strategy_errors.append(f"unsupported strategy kind: {strategy_kind}")
+    if not str(implementation_strategy.get("executor", "")).strip():
+        strategy_errors.append("missing strategy executor")
+    if not node_actions:
+        strategy_errors.append("missing node_actions")
+    if strategy_kind == "profile" and strategy_profile not in VALID_IMPLEMENTATION_PROFILES:
+        strategy_errors.append(f"unsupported profile: {strategy_profile}")
+    if manifest_strategy != implementation_strategy:
+        strategy_errors.append("runtime manifest implementation_strategy does not match spec")
+    placeholder_markers = (
+        "Generated target runtime entry is reachable.",
+        '"status": "ready"',
+        '"status": "dry-run-ready"',
+        "no domain-specific execution adapters yet",
+        "Use the dry-run output as the implementation plan",
+    )
+    runtime_implemented = (
+        "WORKFLOWPROGRAM_TARGET_RUNTIME_KIND" in entry_content
+        and "spec-driven-v1" in entry_content
+        and "run_target_workflow" in entry_content
+        and "IMPLEMENTATION_STRATEGY_KINDS" in runner_content
+        and "_implementation_strategy" in runner_content
+        and "_run_state_machine" in runner_content
+        and "def run_target_workflow" in runner_content
+        and not strategy_errors
+        and not any(marker in entry_content for marker in placeholder_markers)
+        and not any(marker in runner_content for marker in placeholder_markers)
+    )
+    checks.append(
+        _check(
+            "TGT-12",
+            runtime_implemented,
+            (
+                f"entry_script={entry_script}; runner_script={runner_script}; "
+                f"strategy_kind={strategy_kind}; strategy_profile={strategy_profile or 'none'}; "
+                f"strategy_errors={strategy_errors}; "
+                f"placeholder_markers={[marker for marker in placeholder_markers if marker in entry_content or marker in runner_content]}"
+            ),
+            "bundle_policy",
         )
     )
 

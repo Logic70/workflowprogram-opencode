@@ -159,9 +159,13 @@ package agents 是 WorkflowProgram 随包安装到 `.opencode/agents/*.md` 的 O
 
 对已有目标工作流的修改还会经过 controlled change policy。`/wp-evolve`、`/wp-iterate`、`/wp-hotfix` 会在 managed apply 前记录 `RUN_ROOT/outputs/change-policy/change-context.json` 和 `change-policy-summary.json`，校验具体变更请求、用户确认、当前 base spec hash、候选文件是否落在声明写入范围内。这个门禁解决的是“语义授权”，managed apply 继续负责真实文件冲突和回滚证据。
 
-`/wp-develop` 默认是对话式入口。OpenCode 应先询问目标对象、交付物、工具边界、graph 形态、自迭代、目标 CLI command 和 OpenCode plugin hook 等问题，并在你确认设计回读后才执行 runtime 生成目标工作流；未确认时 runtime 只会返回阻塞问题，不会写入目标 `.workflowprogram/design/workflow-spec.yaml`。package agent 证据只能辅助设计，不能替代用户确认。
+`/wp-develop` 默认是对话式入口。OpenCode host/model 应先询问目标对象、交付物、工具边界、graph 形态、自迭代、目标 CLI command 和 OpenCode plugin hook 等问题，并在你确认设计回读后才执行 runtime 生成目标工作流；这段澄清发生在 runtime 之前，不能算作 runtime S1。runtime S1 从 `workflow-entry.py develop` 启动并写出 `RUN_ROOT/outputs/stages/s1-clarify.json` 开始。未确认时 runtime 只会返回阻塞问题，不会写入目标 `.workflowprogram/design/workflow-spec.yaml`。package agent 证据只能辅助设计，不能替代用户确认。
 
 S1 不是泛泛问“输入输出和边界”。OpenCode 版会按 `purpose`、`object_model`、`process_model`、`decision_model`、`evidence_model`、`acceptance_model`、`boundary_model` 七个 logic lenses 形成需求逻辑访谈证据。就绪的 develop run 会留下 `RUN_ROOT/outputs/clarification/question-backlog.json`、`RUN_ROOT/outputs/clarification/requirement-logic-map.json`，并镜像到 `RUN_ROOT/outputs/stages/` 供 S5 校验；只有泛问题或澄清轮次不足的 draft 会被 `validate-workflow-draft.py` 拦截。
+
+项目本地安装时，runtime 的 `--package-root` 应传当前目标项目根目录，而不是 `.workflowprogram/package` 子目录；若 host/model 误传 `<target>/.workflowprogram/package`，入口会归一化回目标根目录并继续用安装清单做 package 校验。非 JSON 模式下 runtime 会在 stdout 输出阶段进度，例如 `[S1/6 clarify] PASS` 和 `[S5/6 validate] PASS`；`--json` 模式仍保持纯 JSON，便于脚本解析。
+
+生成后的 target runtime 是 spec-driven executable wrapper：默认 `dry-run` 读取 `.workflowprogram/design/workflow-spec.yaml` 并返回节点计划；实际运行方式由 `generated_runtime_contract.implementation_strategy` 声明。通用 workflow 使用 `state_machine` 策略执行节点状态与证据记录；需要领域副作用时必须声明受支持的 `profile`，不能靠关键词猜测。target bundle validator 的 `TGT-12` 会拒绝旧版 reachable/ready、dry-run-only placeholder，以及缺少实现策略的 runtime，避免把不可用命令误报为可用。
 
 运行时会在 `RUN_ROOT/outputs/team-plan.json` 和 `RUN_ROOT/outputs/team-plan.md` 生成 agentteam 调度建议。这个文件只是调度指南，不代表 subagent 已经执行；只有 OpenCode 实际调用 `@workflow-designer` 等 agent 并留下响应或调度记录后，才能认为该 agent 参与了运行。`--ai-evidence` 仅保留为 legacy 诊断字段，不能作为设计已发生或可写入目标的验收证据。
 
@@ -332,6 +336,15 @@ python3 tools/build_package.py --source-package-root package --output-root dist/
 - runner / layered validation
 
 但 OpenCode 的入口模型、安装布局、插件边界和运行时调用方式都是独立设计的。
+
+## Runtime stage and contract drift evidence
+
+- `runtime_common.PRODUCT_INTENT_CONTRACT` is the single source for product intent metadata and `stage_sequence`.
+- Every run writes `RUN_ROOT/outputs/stage-contract.json` with the selected intent, command metadata, declared stages, and `contract_fingerprint`.
+- `run_state_validator.py` verifies that `StageCompleted` events match the declared stage contract for that intent.
+- `package-deploy.py install` records `contract_fingerprint` in `.workflowprogram/package/install-manifest.json`.
+- `package-deploy.py status`, `package_contract_validator.py`, and `/wp-doctor` report contract drift when an installed package has the same schema version but a different runtime contract fingerprint.
+- `tools/ci_check.py` runs `tests/test_runtime_contract.py` so stage contract and contract drift regressions stay covered.
 
 ## License
 

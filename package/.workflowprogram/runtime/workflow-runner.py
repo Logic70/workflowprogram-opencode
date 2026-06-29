@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import shlex
 import sys
 from dataclasses import asdict, dataclass
@@ -18,10 +19,13 @@ from runtime_common import (
     MANDATORY_RUNTIME_FILES,
     PRODUCT_INTENT_CONTRACT,
     SCHEMA_VERSION,
+    STAGE_CONTRACT_VERSION,
+    VALID_IMPLEMENTATION_PROFILES,
     DevelopRequest,
     assess_target_workflow,
     aggregate_verdicts,
     append_jsonl,
+    contract_fingerprint,
     detect_package_layout,
     ensure_dir,
     iso_now,
@@ -33,6 +37,7 @@ from runtime_common import (
     read_yaml,
     registry_commands as spec_registry_commands,
     registry_plugins as spec_registry_plugins,
+    stage_sequence_for_intent,
     write_json,
     write_text,
     write_yaml,
@@ -56,6 +61,24 @@ REQUIREMENT_LOGIC_LENSES = (
     "acceptance_model",
     "boundary_model",
 )
+READBACK_CONFIRMATION_KEYS = (
+    "nodes_confirmed",
+    "edges_confirmed",
+    "shared_context_confirmed",
+    "enabled_capabilities_confirmed",
+    "disabled_capabilities_confirmed",
+    "files_to_write_confirmed",
+)
+READBACK_CONFIRMATION_ALIASES = {
+    "nodes_confirmed": ("nodes_confirmed", "nodes"),
+    "edges_confirmed": ("edges_confirmed", "edges"),
+    "shared_context_confirmed": ("shared_context_confirmed", "shared_context"),
+    "enabled_capabilities_confirmed": ("enabled_capabilities_confirmed", "enabled_capabilities"),
+    "disabled_capabilities_confirmed": ("disabled_capabilities_confirmed", "disabled_capabilities"),
+    "files_to_write_confirmed": ("files_to_write_confirmed", "files_to_write", "file_plan"),
+}
+TEMPLATE_FALLBACK_FIXTURE_ENV = "WORKFLOWPROGRAM_ALLOW_TEMPLATE_FALLBACK_FIXTURE"
+EMIT_PROGRESS_ENV = "WORKFLOWPROGRAM_EMIT_PROGRESS"
 
 
 @dataclass
@@ -189,6 +212,19 @@ def _write_progress(run: RunContext, stage_slot: str, stage_id: str, status: str
         existing = ["# WorkflowProgram Progress", ""]
     existing.append(f"- `{stage_slot}` `{stage_id}` `{status}`: {message}")
     write_text(user_progress, "\n".join(existing) + "\n")
+    if os.environ.get(EMIT_PROGRESS_ENV) == "1":
+        sequence = stage_sequence_for_intent(run.intent)
+        total = len(sequence) or 1
+        index = next(
+            (
+                idx
+                for idx, stage in enumerate(sequence, start=1)
+                if stage.get("slot") == stage_slot and stage.get("id") == stage_id
+            ),
+            total,
+        )
+        sys.stdout.write(f"[{stage_slot}/{total} {stage_id}] {status.upper()} - {message}\n")
+        sys.stdout.flush()
 
 
 def _write_stage_summary(
@@ -201,16 +237,39 @@ def _write_stage_summary(
 ) -> None:
     outputs = outputs or {}
     stage_path = Path(run.run_root) / "outputs" / "stages" / f"{stage_slot.lower()}-{stage_id}.json"
+    contract_sequence = stage_sequence_for_intent(run.intent)
+    contract_match = any(
+        stage.get("slot") == stage_slot and stage.get("id") == stage_id for stage in contract_sequence
+    )
     payload = {
         "stage_slot": stage_slot,
         "stage_id": stage_id,
+        "contract_match": contract_match,
         "status": status,
         "message": message,
         "outputs": outputs,
     }
     write_json(stage_path, payload)
     _write_progress(run, stage_slot, stage_id, status, message)
-    _append_event(run, "StageCompleted", stage_slot, status, message, outputs=outputs)
+    _append_event(run, "StageCompleted", stage_slot, status, message, stage_id=stage_id, outputs=outputs)
+
+
+def _write_stage_contract(run: RunContext) -> None:
+    contract = PRODUCT_INTENT_CONTRACT.get(run.intent, {})
+    payload = {
+        "schema_version": SCHEMA_VERSION,
+        "stage_contract_version": STAGE_CONTRACT_VERSION,
+        "intent": run.intent,
+        "command": contract.get("command"),
+        "mutating": contract.get("mutating"),
+        "requires_existing_target": contract.get("requires_existing_target"),
+        "spec_flow": contract.get("spec_flow"),
+        "stage_sequence": stage_sequence_for_intent(run.intent),
+        "contract_fingerprint": contract_fingerprint(),
+        "source": "runtime_common.PRODUCT_INTENT_CONTRACT",
+    }
+    write_json(Path(run.run_root) / "outputs" / "stage-contract.json", payload)
+    _append_event(run, "StageContractLoaded", "CONTRACT", "PASS", "Intent stage contract loaded.", contract=payload)
 
 
 def _bootstrap_run(run: RunContext) -> None:
@@ -218,6 +277,7 @@ def _bootstrap_run(run: RunContext) -> None:
     ensure_dir(run_root / "outputs" / "stages")
     ensure_dir(run_root / "outputs" / "progress")
     ensure_dir(run_root / "outputs" / "candidate")
+    _write_stage_contract(run)
     write_json(run_root / "context.json", asdict(run))
     write_json(
         run_root / "state.json",
@@ -348,6 +408,123 @@ def _inherit_existing_identity(request: DevelopRequest, spec: dict[str, Any]) ->
     return inherited
 
 
+def _template_fallback_fixture_allowed() -> bool:
+    return os.environ.get(TEMPLATE_FALLBACK_FIXTURE_ENV) == "1"
+
+
+def _coerce_evidence_text(value: Any) -> str:
+    if isinstance(value, dict):
+        for key in ("answer", "accepted_answer", "summary", "value"):
+            text = str(value.get(key, "")).strip()
+            if text:
+                return text
+        return ""
+    return str(value or "").strip()
+
+
+def _lens_answers_from_evidence(evidence: dict[str, Any] | None) -> dict[str, str]:
+    if not isinstance(evidence, dict):
+        return {}
+    raw_answers = evidence.get("lens_answers")
+    if not isinstance(raw_answers, dict):
+        raw_answers = evidence.get("logic_lenses")
+    if not isinstance(raw_answers, dict):
+        return {}
+    answers: dict[str, str] = {}
+    for lens in REQUIREMENT_LOGIC_LENSES:
+        answers[lens] = _coerce_evidence_text(raw_answers.get(lens))
+    return answers
+
+
+def _readback_from_evidence(evidence: dict[str, Any] | None) -> dict[str, bool]:
+    raw_readback = evidence.get("readback") if isinstance(evidence, dict) else None
+    if not isinstance(raw_readback, dict) and isinstance(evidence, dict):
+        raw_readback = evidence.get("readback_confirmation")
+    if not isinstance(raw_readback, dict) and isinstance(evidence, dict):
+        raw_readback = evidence.get("readback_confirmations")
+    if not isinstance(raw_readback, dict):
+        raw_readback = {}
+    return {
+        key: any(raw_readback.get(alias) is True for alias in READBACK_CONFIRMATION_ALIASES[key])
+        for key in READBACK_CONFIRMATION_KEYS
+    }
+
+
+def _clarification_evidence_from_spec(spec: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(spec, dict):
+        return None
+    meta = spec.get("meta", {})
+    if isinstance(meta, dict) and isinstance(meta.get("clarification"), dict):
+        return meta["clarification"]
+    if isinstance(spec.get("clarification"), dict):
+        return spec["clarification"]
+    return None
+
+
+def _normalise_clarification_evidence(evidence: dict[str, Any] | None) -> tuple[dict[str, Any] | None, list[str]]:
+    errors: list[str] = []
+    if not isinstance(evidence, dict):
+        return None, ["meta.clarification is required"]
+
+    method = str(evidence.get("method", "")).strip()
+    if method != "requirement-logic-interview":
+        errors.append("clarification.method must be requirement-logic-interview")
+
+    try:
+        rounds = int(evidence.get("rounds", 0) or 0)
+    except (TypeError, ValueError):
+        rounds = 0
+    if rounds < 2:
+        errors.append("clarification.rounds must be >= 2")
+
+    readback_confirmed = evidence.get("readback_confirmed") is True
+    if not readback_confirmed:
+        errors.append("clarification.readback_confirmed must be true")
+
+    lens_answers = _lens_answers_from_evidence(evidence)
+    missing_answers = [lens for lens, answer in lens_answers.items() if not answer]
+    if missing_answers:
+        errors.append(f"clarification.lens_answers missing answers for {missing_answers}")
+
+    readback = _readback_from_evidence(evidence)
+    missing_readback = [key for key, confirmed in readback.items() if not confirmed]
+    if missing_readback:
+        errors.append(f"clarification.readback missing confirmations for {missing_readback}")
+
+    normalised = {
+        "method": method,
+        "rounds": rounds,
+        "readback_confirmed": readback_confirmed,
+        "mode": str(evidence.get("mode", "accepted_readback")).strip() or "accepted_readback",
+        "summary": str(evidence.get("summary", "")).strip()
+        or "Accepted requirement-logic interview evidence was consumed.",
+        "lens_answers": lens_answers,
+        "readback": readback,
+    }
+    return normalised, errors
+
+
+def _template_fixture_clarification_evidence(request: DevelopRequest) -> dict[str, Any]:
+    lens_answers = {
+        "purpose": f"Generate and validate a target OpenCode workflow for: {request.summary}",
+        "object_model": "Inputs are user arguments and target project context; outputs are managed workflow assets and run evidence.",
+        "process_model": "Clarify, inspect context, design graph, generate bundle, validate, optionally iterate, then record lessons.",
+        "decision_model": "Branch on missing design input, managed conflicts, validation failure, and accepted warning conditions.",
+        "evidence_model": "Require run state, stage summaries, managed apply result, validation summary, and S5 judge evidence.",
+        "acceptance_model": "Exercise generation success, blocked unmanaged overwrite, validation failure, and environment-skip scenarios.",
+        "boundary_model": "Write only declared WorkflowProgram and OpenCode managed paths under the target root.",
+    }
+    return {
+        "method": "requirement-logic-interview",
+        "rounds": 2,
+        "readback_confirmed": True,
+        "mode": "template_fallback_fixture",
+        "summary": "Deterministic fixture evidence for explicit template fallback tests.",
+        "lens_answers": lens_answers,
+        "readback": {key: True for key in READBACK_CONFIRMATION_KEYS},
+    }
+
+
 def _write_clarification_package(
     run: RunContext,
     request: DevelopRequest,
@@ -355,6 +532,7 @@ def _write_clarification_package(
     blocking_questions: list[str] | None = None,
     non_blocking_questions: list[str] | None = None,
     mode: str = "direct-command",
+    clarification_evidence: dict[str, Any] | None = None,
 ) -> dict[str, str]:
     clarification_root = Path(run.run_root) / "outputs" / "clarification"
     stages_root = Path(run.run_root) / "outputs" / "stages"
@@ -363,26 +541,42 @@ def _write_clarification_package(
     blocking_questions = blocking_questions or []
     non_blocking_questions = non_blocking_questions or []
     ready = not blocking_questions
-    clarification_rounds = 2 if run.confirmed else 1
+    clarification_evidence = clarification_evidence or {}
+    evidence_lens_answers = _lens_answers_from_evidence(clarification_evidence)
+    evidence_readback = _readback_from_evidence(clarification_evidence)
+    readback_confirmed = ready and clarification_evidence.get("readback_confirmed") is True
+    try:
+        evidence_rounds = int(clarification_evidence.get("rounds", 0) or 0)
+    except (TypeError, ValueError):
+        evidence_rounds = 0
+    clarification_rounds = max(evidence_rounds, 2 if ready and readback_confirmed else 1)
+    clarification_summary = str(clarification_evidence.get("summary", "")).strip()
+    answer_source_label = (
+        "template fallback fixture"
+        if mode == "template-fallback-fixture"
+        else "accepted requirement readback"
+        if clarification_evidence
+        else "blocking clarification"
+    )
     logic_lens_inputs = {
         "purpose": {
             "question": "Why is this workflow needed, and which signal proves it succeeded?",
-            "answer_source": "accepted readback" if run.confirmed else "blocking clarification",
+            "answer_source": answer_source_label,
             "design_consequence": "Determines terminal verdict, success criteria, and S5 evidence.",
         },
         "object_model": {
             "question": "Which objects are read, transformed, classified, or produced?",
-            "answer_source": "accepted workflow spec" if run.source_spec else "user request",
+            "answer_source": answer_source_label,
             "design_consequence": "Determines node inputs, outputs, and context contract.",
         },
         "process_model": {
             "question": "Which business steps, graph nodes, branches, or fan-in/fan-out paths are required?",
-            "answer_source": "accepted graph readback" if run.confirmed else "blocking clarification",
+            "answer_source": answer_source_label,
             "design_consequence": "Determines nodes and transitions.",
         },
         "decision_model": {
             "question": "Which thresholds, choices, policies, or human approvals change execution?",
-            "answer_source": "accepted workflow spec" if run.source_spec else "user request",
+            "answer_source": answer_source_label,
             "design_consequence": "Determines branch conditions and handoff rules.",
         },
         "evidence_model": {
@@ -392,7 +586,7 @@ def _write_clarification_package(
         },
         "acceptance_model": {
             "question": "Which positive, negative, and ambiguous scenarios validate the workflow?",
-            "answer_source": "accepted design" if run.confirmed else "blocking clarification",
+            "answer_source": answer_source_label,
             "design_consequence": "Determines acceptance tests and traceability.",
         },
         "boundary_model": {
@@ -401,6 +595,9 @@ def _write_clarification_package(
             "design_consequence": "Determines stop conditions, write boundaries, privacy limits, and failure kinds.",
         },
     }
+    for lens, answer in evidence_lens_answers.items():
+        if answer and lens in logic_lens_inputs:
+            logic_lens_inputs[lens]["answer"] = answer
     question_backlog = {
         "lead_role": "requirement-clarification-lead",
         "direct_user_contact_roles": ["requirement-clarification-lead"],
@@ -411,8 +608,10 @@ def _write_clarification_package(
                 "id": f"Q-{index:03d}",
                 "lens": lens,
                 "question": data["question"],
+                "answer": data.get("answer", ""),
+                "answer_source": data["answer_source"],
                 "why_design_consequential": data["design_consequence"],
-                "status": "answered" if ready else "blocking",
+                "status": "answered" if ready and data.get("answer") else "blocking",
             }
             for index, (lens, data) in enumerate(logic_lens_inputs.items(), start=1)
         ],
@@ -466,21 +665,24 @@ def _write_clarification_package(
         "summary": (
             "Interactive clarification is required before generating the target workflow."
             if blocking_questions
-            else "No explicit clarification round was required for this direct command invocation."
+            else clarification_summary or "Accepted clarification evidence was consumed for this run."
         ),
     }
     readiness_report = {
         "ready": ready,
         "clarification_mode": mode,
         "blocking_open_questions": len(blocking_questions),
-        "readback_confirmed": run.confirmed,
+        "readback_confirmed": readback_confirmed,
         "requirement_logic_interview_ready": ready,
-        "logic_lenses_complete": all(lens in logic_lens_inputs for lens in REQUIREMENT_LOGIC_LENSES),
+        "logic_lenses_complete": all(
+            lens in logic_lens_inputs and bool(logic_lens_inputs[lens].get("answer"))
+            for lens in REQUIREMENT_LOGIC_LENSES
+        ),
         "generic_questions_blocked": not ready,
         "reason": (
             "The request is too broad to generate a useful workflow without a design conversation."
             if blocking_questions
-            else "Explicit package command invocation produced a normalized develop request."
+            else clarification_summary or "Accepted readback evidence completed the requirement logic interview."
         ),
     }
     challenge_report = {
@@ -523,7 +725,7 @@ def _write_clarification_package(
     }
     evidence = {
         "intent": run.intent,
-        "readback_confirmed": run.confirmed,
+        "readback_confirmed": readback_confirmed,
         "logic_map_ready": ready,
         "s2_handoff_ready": ready,
         "s3_handoff_ready": ready,
@@ -541,6 +743,10 @@ def _write_clarification_package(
         "blocking_open_questions": len(blocking_questions),
         "legacy_ai_evidence_supplied": bool(run.ai_evidence.strip()),
         "legacy_ai_evidence_success_gate": False,
+        "clarification_source": mode,
+        "answered_lenses": sorted(lens for lens, answer in evidence_lens_answers.items() if answer),
+        "answer_count": sum(1 for answer in evidence_lens_answers.values() if answer),
+        "readback_confirmation": evidence_readback,
     }
     assumption_log = "\n".join(
         [
@@ -620,6 +826,32 @@ def _load_clarification_package(artifact_paths: dict[str, str]) -> dict[str, Any
         "clarification_handoff": handoff,
         "clarification_evidence": evidence,
         "assumption_log": assumption_log,
+    }
+
+
+def _clarification_meta_from_package(clarification_package: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not clarification_package:
+        return None
+    logic_map = clarification_package.get("requirement_logic_map", {})
+    lenses = logic_map.get("logic_lenses", {}) if isinstance(logic_map, dict) else {}
+    lens_answers = {
+        lens: str(lenses.get(lens, {}).get("answer", "")).strip()
+        for lens in REQUIREMENT_LOGIC_LENSES
+        if isinstance(lenses.get(lens), dict)
+    }
+    evidence = clarification_package.get("clarification_evidence", {})
+    record = clarification_package.get("clarification_record", {})
+    readiness = clarification_package.get("design_readiness_report", {})
+    questions = clarification_package.get("open_questions", {})
+    return {
+        "method": record.get("clarification_method", {}).get("id", "requirement-logic-interview"),
+        "rounds": record.get("clarification_rounds", 0),
+        "readback_confirmed": evidence.get("readback_confirmed") is True,
+        "mode": readiness.get("clarification_mode"),
+        "ready": readiness.get("ready") is True,
+        "summary": questions.get("summary"),
+        "lens_answers": lens_answers,
+        "readback": evidence.get("readback_confirmation", {}),
     }
 
 
@@ -770,6 +1002,36 @@ def _default_loop_policy(node_id: str) -> dict[str, Any]:
             f"outputs/stages/loops/{node_id}/iteration-summary.jsonl",
             f"outputs/stages/loops/{node_id}/final-verdict.json",
         ],
+    }
+
+
+def _node_action_for(node: dict[str, Any], action_type: str) -> dict[str, Any]:
+    node_id = str(node.get("id", "")).strip()
+    return {
+        "node_id": node_id,
+        "action_type": action_type,
+        "summary": str(node.get("purpose") or node.get("name") or node_id).strip(),
+        "inputs": [str(item) for item in node.get("inputs", []) if str(item).strip()],
+        "outputs": [str(item) for item in node.get("outputs", []) if str(item).strip()],
+        "evidence_outputs": [f"outputs/target-runtime/nodes/{node_id}.json"],
+    }
+
+
+def _implementation_strategy_for_request(request: DevelopRequest, nodes: list[dict[str, Any]]) -> dict[str, Any]:
+    command_name = (request.target_command_name or "").strip().lower()
+    if command_name == "disk-cleanup":
+        return {
+            "kind": "profile",
+            "executor": "workflowprogram-target-runtime",
+            "profile": "disk_cleanup",
+            "profile_contract": "safe local scan plus selection-gated execute",
+            "node_actions": [_node_action_for(node, "profile_step") for node in nodes],
+        }
+    return {
+        "kind": "state_machine",
+        "executor": "workflowprogram-target-runtime",
+        "side_effects": "records target runtime state and evidence only; domain side effects require an explicit profile or model task in the accepted spec",
+        "node_actions": [_node_action_for(node, "state_transition") for node in nodes],
     }
 
 
@@ -999,6 +1261,7 @@ def _build_workflow_spec(
             "condition": "iteration stops with unresolved or accepted residual work",
         },
     ]
+    implementation_strategy = _implementation_strategy_for_request(request, nodes)
 
     return {
         "schema_version": SCHEMA_VERSION,
@@ -1009,18 +1272,7 @@ def _build_workflow_spec(
             "source_design": "workflowprogram-opencode-v2",
             "complexity": request.complexity,
             "request_summary": request.summary,
-            "clarification": (
-                {
-                    "mode": clarification_package["design_readiness_report"].get("clarification_mode"),
-                    "ready": clarification_package["design_readiness_report"].get("ready"),
-                    "blocking_open_questions": clarification_package["design_readiness_report"].get(
-                        "blocking_open_questions"
-                    ),
-                    "summary": clarification_package["open_questions"].get("summary"),
-                }
-                if clarification_package
-                else None
-            ),
+            "clarification": _clarification_meta_from_package(clarification_package),
         },
         "nodes": nodes,
         "transitions": transitions,
@@ -1147,6 +1399,7 @@ def _build_workflow_spec(
             "run_root_dir": ".workflowprogram/runs",
             "mode": "shared-control-plane-wrapper",
             "runtime_capabilities": runtime_capabilities,
+            "implementation_strategy": implementation_strategy,
         },
         "test_contract": {
             "entry": {
@@ -1590,6 +1843,7 @@ def _materialize_accepted_design(
     meta = spec.setdefault("meta", {})
     if isinstance(meta, dict):
         meta["source_intent"] = intent
+        meta["source_design_mode"] = "accepted_spec"
         meta.setdefault("request_summary", request.summary)
 
     run_root = Path(run.run_root)
@@ -1681,57 +1935,705 @@ def _materialize_template_fallback_design(
 
 
 def _target_runtime_entry(spec_name: str) -> str:
-    return f"""#!/usr/bin/env python3
+    return """#!/usr/bin/env python3
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 from pathlib import Path
 
 
+WORKFLOWPROGRAM_TARGET_RUNTIME_KIND = "spec-driven-v1"
+WORKFLOW_NAME = __SPEC_NAME__
+
+
+def _load_runner_module():
+    runner_path = Path(__file__).resolve().parent / "workflow-runner.py"
+    spec = importlib.util.spec_from_file_location("target_workflow_runner", runner_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load target runtime runner from {runner_path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Generated target runtime entry")
+    parser = argparse.ArgumentParser(description="Generated spec-driven target runtime entry")
     parser.add_argument("--target-root", default=str(Path.cwd()))
+    parser.add_argument("--mode", choices=("dry-run", "run", "scan", "execute"), default="dry-run")
+    parser.add_argument("--execute", action="store_true", help="Backward-compatible alias for --mode execute")
+    parser.add_argument("--scan-root", action="append", default=[], help="Root to scan; repeatable")
+    parser.add_argument("--selection-file", default="", help="JSON or newline file containing selected candidate ids")
+    parser.add_argument("--confirm-cleanup", action="store_true", help="Required before destructive cleanup")
+    parser.add_argument("--max-candidates", type=int, default=1000)
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
-    payload = {{
-        "workflow": "{spec_name}",
-        "target_root": str(Path(args.target_root).resolve()),
-        "message": "Generated target runtime entry is reachable.",
-    }}
+    target_root = Path(args.target_root).resolve()
+    mode = "execute" if args.execute and args.mode == "dry-run" else args.mode
+    runner = _load_runner_module()
+    payload = runner.run_target_workflow(
+        target_root=target_root,
+        mode=mode,
+        scan_roots=[Path(item) for item in args.scan_root],
+        selection_file=Path(args.selection_file) if args.selection_file else None,
+        confirm_cleanup=args.confirm_cleanup,
+        max_candidates=max(1, args.max_candidates),
+    )
     if args.json:
         print(json.dumps(payload, indent=2, ensure_ascii=True))
     else:
-        print(payload["message"])
-    return 0
+        print(f"[{payload['verdict']}] {payload['message']}")
+        for step in payload.get("plan", []):
+            print(f"- {step.get('index')}. {step.get('id')}: {step.get('label')}")
+        if payload.get("scan_report"):
+            print(f"scan_report={payload['scan_report']}")
+        if payload.get("cleanup_report"):
+            print(f"cleanup_report={payload['cleanup_report']}")
+    return 0 if payload.get("verdict") == "PASS" else 1
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
-"""
+""".replace("__SPEC_NAME__", json.dumps(spec_name, ensure_ascii=True))
 
 
 def _target_runtime_runner(spec_name: str) -> str:
-    return f"""#!/usr/bin/env python3
+    return """#!/usr/bin/env python3
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import shutil
+from datetime import datetime, timezone
 from pathlib import Path
+
+try:
+    import yaml
+except ImportError:  # pragma: no cover - generated target runtime may run outside the WP venv.
+    yaml = None
+
+
+WORKFLOWPROGRAM_TARGET_RUNTIME_KIND = "spec-driven-v1"
+WORKFLOW_NAME = __SPEC_NAME__
+IMPLEMENTATION_STRATEGY_KINDS = ("state_machine", "profile")
+IMPLEMENTATION_PROFILES = ("disk_cleanup",)
+SUPPORTED_MODES = ("dry-run", "run", "scan", "execute")
+PROTECTED_PARTS = {".git", ".workflowprogram", "node_modules"}
+SAFE_DIRECTORY_NAMES = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
+CLEANABLE_SUFFIXES = {".tmp", ".temp", ".log", ".bak", ".old", ".dmp", ".cache"}
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _write_json(path: Path, payload) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2, ensure_ascii=True) + "\\n", encoding="utf-8")
+
+
+def _append_jsonl(path: Path, payload) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8", newline="\\n") as handle:
+        handle.write(json.dumps(payload, ensure_ascii=True) + "\\n")
+
+
+def _make_run_root(target_root: Path) -> Path:
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    run_root = target_root / ".workflowprogram" / "runs" / f"target-{stamp}"
+    run_root.mkdir(parents=True, exist_ok=True)
+    return run_root
+
+
+def _load_spec(target_root: Path) -> dict:
+    spec_path = target_root / ".workflowprogram" / "design" / "workflow-spec.yaml"
+    if not spec_path.is_file():
+        raise FileNotFoundError(f"workflow spec missing: {spec_path}")
+    text = spec_path.read_text(encoding="utf-8")
+    if yaml is None:
+        return _minimal_spec_parse(text)
+    payload = yaml.safe_load(text)
+    return payload if isinstance(payload, dict) else {}
+
+
+def _minimal_spec_parse(text: str) -> dict:
+    nodes = []
+    registry_commands = []
+    implementation_strategy = {}
+    in_nodes = False
+    in_commands = False
+    in_generated_runtime_contract = False
+    in_implementation_strategy = False
+    current = None
+    current_command = None
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if stripped == "generated_runtime_contract:":
+            in_generated_runtime_contract = True
+            in_implementation_strategy = False
+            in_nodes = False
+            in_commands = False
+            continue
+        if in_generated_runtime_contract and stripped == "implementation_strategy:":
+            in_implementation_strategy = True
+            continue
+        if stripped == "nodes:":
+            in_nodes = True
+            in_commands = False
+            in_generated_runtime_contract = False
+            in_implementation_strategy = False
+            continue
+        if stripped == "commands:":
+            in_nodes = False
+            in_commands = True
+            in_implementation_strategy = False
+            continue
+        if in_nodes and raw_line and not raw_line.startswith((" ", "-")):
+            in_nodes = False
+        if in_commands and raw_line and not raw_line.startswith((" ", "-")):
+            in_commands = False
+        if in_generated_runtime_contract and raw_line and not raw_line.startswith((" ", "-")):
+            in_generated_runtime_contract = False
+            in_implementation_strategy = False
+        if in_implementation_strategy:
+            if stripped.startswith("kind:"):
+                implementation_strategy["kind"] = stripped.split(":", 1)[1].strip().strip('"')
+            elif stripped.startswith("executor:"):
+                implementation_strategy["executor"] = stripped.split(":", 1)[1].strip().strip('"')
+            elif stripped.startswith("profile:"):
+                implementation_strategy["profile"] = stripped.split(":", 1)[1].strip().strip('"')
+        if in_nodes:
+            if stripped.startswith("- id:"):
+                if current:
+                    nodes.append(current)
+                current = {"id": stripped.split(":", 1)[1].strip().strip('"')}
+            elif current is not None and stripped.startswith("label:"):
+                current["label"] = stripped.split(":", 1)[1].strip().strip('"')
+            elif current is not None and stripped.startswith("type:"):
+                current["type"] = stripped.split(":", 1)[1].strip().strip('"')
+        if in_commands:
+            if stripped.startswith("- name:"):
+                if current_command:
+                    registry_commands.append(current_command)
+                current_command = {"name": stripped.split(":", 1)[1].strip().strip('"')}
+            elif current_command is not None and stripped.startswith("file:"):
+                current_command["file"] = stripped.split(":", 1)[1].strip().strip('"')
+    if current:
+        nodes.append(current)
+    if current_command:
+        registry_commands.append(current_command)
+    if not implementation_strategy:
+        implementation_strategy = {
+            "kind": "state_machine",
+            "executor": "workflowprogram-target-runtime",
+        }
+    implementation_strategy.setdefault(
+        "node_actions",
+        [
+            {
+                "node_id": str(node.get("id", "")).strip(),
+                "action_type": (
+                    "profile_step"
+                    if implementation_strategy.get("kind") == "profile"
+                    else "state_transition"
+                ),
+                "evidence_outputs": [f"outputs/target-runtime/nodes/{str(node.get('id', '')).strip()}.json"],
+            }
+            for node in nodes
+            if str(node.get("id", "")).strip()
+        ],
+    )
+    return {
+        "meta": {"name": WORKFLOW_NAME},
+        "nodes": nodes,
+        "registry": {"commands": registry_commands},
+        "generated_runtime_contract": {"runtime_capabilities": [], "implementation_strategy": implementation_strategy},
+    }
+
+
+def _execution_plan(spec: dict) -> list[dict]:
+    nodes = spec.get("nodes", [])
+    if not isinstance(nodes, list):
+        return []
+    plan = []
+    for index, node in enumerate(nodes, start=1):
+        if not isinstance(node, dict):
+            continue
+        plan.append({
+            "index": index,
+            "id": node.get("id"),
+            "type": node.get("type", "task"),
+            "label": node.get("label") or node.get("name") or node.get("id"),
+            "purpose": node.get("purpose", ""),
+        })
+    return plan
+
+
+def _implementation_strategy(spec: dict) -> dict:
+    generated = spec.get("generated_runtime_contract", {})
+    if not isinstance(generated, dict):
+        return {}
+    strategy = generated.get("implementation_strategy", {})
+    return strategy if isinstance(strategy, dict) else {}
+
+
+def _declared_profiles(strategy: dict) -> list[str]:
+    if strategy.get("kind") != "profile":
+        return []
+    profile = str(strategy.get("profile", "")).strip()
+    return [profile] if profile else []
+
+
+def _strategy_payload(strategy: dict) -> dict:
+    return {
+        "kind": strategy.get("kind"),
+        "executor": strategy.get("executor"),
+        "profile": strategy.get("profile"),
+        "node_action_count": len(strategy.get("node_actions", [])) if isinstance(strategy.get("node_actions"), list) else 0,
+    }
+
+
+def _detect_profiles(spec: dict) -> list[str]:
+    return _declared_profiles(_implementation_strategy(spec))
+
+
+def _default_scan_roots(target_root: Path) -> list[Path]:
+    roots = []
+    for key in ("TEMP", "TMP"):
+        value = os.environ.get(key)
+        if value:
+            roots.append(Path(value))
+    sandbox = target_root / "cleanup-targets"
+    if sandbox.exists():
+        roots.append(sandbox)
+    unique = []
+    seen = set()
+    for root in roots:
+        try:
+            resolved = root.expanduser().resolve()
+        except OSError:
+            continue
+        marker = str(resolved).lower()
+        if marker in seen or not resolved.exists() or not resolved.is_dir():
+            continue
+        seen.add(marker)
+        unique.append(resolved)
+    return unique
+
+
+def _is_protected(path: Path) -> bool:
+    return any(part in PROTECTED_PARTS for part in path.parts)
+
+
+def _candidate_id(path: Path) -> str:
+    return hashlib.sha256(str(path).lower().encode("utf-8")).hexdigest()[:16]
+
+
+def _directory_size(path: Path, limit: int = 10000) -> int:
+    total = 0
+    count = 0
+    for item in path.rglob("*"):
+        count += 1
+        if count > limit:
+            break
+        try:
+            if item.is_file():
+                total += item.stat().st_size
+        except OSError:
+            continue
+    return total
+
+
+def _candidate_for(path: Path, root: Path, default_candidate: bool) -> dict | None:
+    if _is_protected(path):
+        return None
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    if path.is_dir():
+        if path.name not in SAFE_DIRECTORY_NAMES:
+            return None
+        size = _directory_size(path)
+        kind = "directory"
+        category = "cache-directory"
+    elif path.is_file():
+        suffix = path.suffix.lower()
+        if not default_candidate and suffix not in CLEANABLE_SUFFIXES:
+            return None
+        size = stat.st_size
+        kind = "file"
+        category = "temporary-file" if suffix in {".tmp", ".temp"} else "cleanup-file"
+    else:
+        return None
+    try:
+        rel = str(path.relative_to(root))
+    except ValueError:
+        rel = path.name
+    return {
+        "id": _candidate_id(path),
+        "path": str(path),
+        "relative_path": rel,
+        "root": str(root),
+        "kind": kind,
+        "category": category,
+        "size_bytes": size,
+        "mtime": datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat().replace("+00:00", "Z"),
+        "delete_supported": kind == "file" or path.name in SAFE_DIRECTORY_NAMES,
+    }
+
+
+def _scan_candidates(scan_roots: list[Path], max_candidates: int) -> list[dict]:
+    candidates = []
+    for root in scan_roots:
+        default_candidate = str(root).lower() in {
+            str(Path(os.environ.get("TEMP", "")).expanduser().resolve()).lower()
+            for _ in [0]
+            if os.environ.get("TEMP")
+        } | {
+            str(Path(os.environ.get("TMP", "")).expanduser().resolve()).lower()
+            for _ in [0]
+            if os.environ.get("TMP")
+        }
+        try:
+            iterator = root.rglob("*")
+        except OSError:
+            continue
+        for path in iterator:
+            candidate = _candidate_for(path, root, default_candidate)
+            if candidate is None:
+                continue
+            candidates.append(candidate)
+            if len(candidates) >= max_candidates:
+                return candidates
+    return candidates
+
+
+def _load_selection(selection_file: Path | None) -> set[str]:
+    if selection_file is None:
+        return set()
+    text = selection_file.read_text(encoding="utf-8").strip()
+    if not text:
+        return set()
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError:
+        return {line.strip() for line in text.splitlines() if line.strip()}
+    if isinstance(payload, list):
+        return {str(item).strip() for item in payload if str(item).strip()}
+    if isinstance(payload, dict):
+        for key in ("selected_ids", "ids", "candidates"):
+            value = payload.get(key)
+            if isinstance(value, list):
+                return {str(item).strip() for item in value if str(item).strip()}
+    return set()
+
+
+def _delete_candidate(candidate: dict) -> dict:
+    path = Path(str(candidate["path"]))
+    result = {"id": candidate["id"], "path": str(path), "deleted": False, "error": None}
+    if _is_protected(path):
+        result["error"] = "protected_path"
+        return result
+    if not candidate.get("delete_supported"):
+        result["error"] = "delete_not_supported"
+        return result
+    try:
+        if path.is_file():
+            path.unlink()
+            result["deleted"] = True
+        elif path.is_dir() and path.name in SAFE_DIRECTORY_NAMES:
+            shutil.rmtree(path)
+            result["deleted"] = True
+        else:
+            result["error"] = "unsupported_path_type"
+    except OSError as exc:
+        result["error"] = f"{type(exc).__name__}: {exc}"
+    return result
+
+
+def _run_state_machine(target_root: Path, mode: str, plan: list[dict], spec: dict, strategy: dict) -> dict:
+    run_root = _make_run_root(target_root)
+    events_path = run_root / "events.jsonl"
+    _append_jsonl(events_path, {"time": _utc_now(), "event": "TargetRunStarted", "mode": mode})
+    node_actions = strategy.get("node_actions", [])
+    if not isinstance(node_actions, list):
+        node_actions = []
+    actions_by_node = {
+        str(action.get("node_id", "")).strip(): action
+        for action in node_actions
+        if isinstance(action, dict) and str(action.get("node_id", "")).strip()
+    }
+    node_results = []
+    for step in plan:
+        node_id = str(step.get("id", "")).strip()
+        action = actions_by_node.get(node_id, {})
+        _append_jsonl(events_path, {"time": _utc_now(), "event": "NodeStarted", "node_id": node_id})
+        result = {
+            "node_id": node_id,
+            "label": step.get("label"),
+            "action_type": action.get("action_type", "state_transition") if isinstance(action, dict) else "state_transition",
+            "status": "PASS",
+            "side_effects": "runtime_state_only",
+            "message": "State-machine node recorded. Domain side effects require an explicit profile or model task in workflow-spec.yaml.",
+            "inputs": action.get("inputs", []) if isinstance(action, dict) else [],
+            "outputs": action.get("outputs", []) if isinstance(action, dict) else [],
+            "generated_at": _utc_now(),
+        }
+        node_path = run_root / "outputs" / "target-runtime" / "nodes" / f"{node_id}.json"
+        _write_json(node_path, result)
+        result["evidence_path"] = str(node_path)
+        node_results.append(result)
+        _append_jsonl(events_path, {"time": _utc_now(), "event": "NodeCompleted", "node_id": node_id, "status": "PASS"})
+    payload = {
+        "workflow": WORKFLOW_NAME,
+        "runtime_kind": WORKFLOWPROGRAM_TARGET_RUNTIME_KIND,
+        "implementation_strategy": _strategy_payload(strategy),
+        "implementation_profiles": _declared_profiles(strategy),
+        "supported_modes": list(SUPPORTED_MODES),
+        "mode": mode,
+        "verdict": "PASS",
+        "message": "State-machine workflow run completed with runtime-state side effects only.",
+        "target_root": str(target_root),
+        "run_root": str(run_root),
+        "node_count": len(plan),
+        "executed_node_count": len(node_results),
+        "plan": plan,
+        "node_results": node_results,
+        "capabilities": spec.get("generated_runtime_contract", {}).get("runtime_capabilities", []),
+    }
+    _write_json(run_root / "state.json", payload)
+    _append_jsonl(events_path, {"time": _utc_now(), "event": "TargetRunCompleted", "status": "PASS"})
+    return payload
+
+
+def _run_disk_cleanup(
+    target_root: Path,
+    mode: str,
+    scan_roots: list[Path],
+    selection_file: Path | None,
+    confirm_cleanup: bool,
+    max_candidates: int,
+    plan: list[dict],
+    spec: dict,
+) -> dict:
+    resolved_roots = []
+    for root in scan_roots or _default_scan_roots(target_root):
+        try:
+            candidate = root.expanduser().resolve()
+        except OSError:
+            continue
+        if candidate.exists() and candidate.is_dir() and not _is_protected(candidate):
+            resolved_roots.append(candidate)
+    run_root = _make_run_root(target_root)
+    events_path = run_root / "events.jsonl"
+    _append_jsonl(events_path, {"time": _utc_now(), "event": "TargetRunStarted", "mode": mode})
+    candidates = _scan_candidates(resolved_roots, max_candidates)
+    scan_report = {
+        "workflow": WORKFLOW_NAME,
+        "runtime_kind": WORKFLOWPROGRAM_TARGET_RUNTIME_KIND,
+        "implementation_profile": "disk_cleanup",
+        "mode": "scan",
+        "target_root": str(target_root),
+        "scan_roots": [str(root) for root in resolved_roots],
+        "candidate_count": len(candidates),
+        "total_bytes": sum(int(item.get("size_bytes", 0)) for item in candidates),
+        "candidates": candidates,
+        "generated_at": _utc_now(),
+    }
+    scan_report_path = run_root / "outputs" / "disk-cleanup-scan.json"
+    _write_json(scan_report_path, scan_report)
+    _append_jsonl(events_path, {"time": _utc_now(), "event": "ScanCompleted", "candidate_count": len(candidates)})
+    if mode == "scan":
+        payload = {
+            "workflow": WORKFLOW_NAME,
+            "runtime_kind": WORKFLOWPROGRAM_TARGET_RUNTIME_KIND,
+            "implementation_strategy": _strategy_payload(_implementation_strategy(spec)),
+            "implementation_profiles": _detect_profiles(spec),
+            "implementation_profile": "disk_cleanup",
+            "supported_modes": list(SUPPORTED_MODES),
+            "mode": mode,
+            "verdict": "PASS",
+            "message": "Disk cleanup scan completed. Review candidates before execute mode.",
+            "target_root": str(target_root),
+            "run_root": str(run_root),
+            "scan_report": str(scan_report_path),
+            "candidate_count": len(candidates),
+            "total_bytes": scan_report["total_bytes"],
+            "plan": plan,
+            "capabilities": spec.get("generated_runtime_contract", {}).get("runtime_capabilities", []),
+        }
+        _write_json(run_root / "state.json", payload)
+        return payload
+    if mode != "execute":
+        raise ValueError(f"unsupported disk cleanup mode: {mode}")
+    if not confirm_cleanup:
+        payload = {
+            "workflow": WORKFLOW_NAME,
+            "runtime_kind": WORKFLOWPROGRAM_TARGET_RUNTIME_KIND,
+            "implementation_strategy": _strategy_payload(_implementation_strategy(spec)),
+            "implementation_profile": "disk_cleanup",
+            "mode": mode,
+            "verdict": "FAIL",
+            "message": "Execute mode requires --confirm-cleanup.",
+            "target_root": str(target_root),
+            "run_root": str(run_root),
+            "scan_report": str(scan_report_path),
+            "candidate_count": len(candidates),
+            "plan": plan,
+        }
+        _write_json(run_root / "state.json", payload)
+        return payload
+    selected_ids = _load_selection(selection_file)
+    if not selected_ids:
+        payload = {
+            "workflow": WORKFLOW_NAME,
+            "runtime_kind": WORKFLOWPROGRAM_TARGET_RUNTIME_KIND,
+            "implementation_strategy": _strategy_payload(_implementation_strategy(spec)),
+            "implementation_profile": "disk_cleanup",
+            "mode": mode,
+            "verdict": "FAIL",
+            "message": "Execute mode requires a non-empty --selection-file.",
+            "target_root": str(target_root),
+            "run_root": str(run_root),
+            "scan_report": str(scan_report_path),
+            "candidate_count": len(candidates),
+            "plan": plan,
+        }
+        _write_json(run_root / "state.json", payload)
+        return payload
+    selected = [item for item in candidates if item["id"] in selected_ids]
+    deletions = [_delete_candidate(item) for item in selected]
+    deleted_bytes = sum(
+        int(item.get("size_bytes", 0))
+        for item in selected
+        if any(result["id"] == item["id"] and result["deleted"] for result in deletions)
+    )
+    errors = [item for item in deletions if item.get("error")]
+    cleanup_report = {
+        "workflow": WORKFLOW_NAME,
+        "implementation_profile": "disk_cleanup",
+        "mode": "execute",
+        "selection_file": str(selection_file) if selection_file else None,
+        "selected_count": len(selected),
+        "deleted_count": sum(1 for item in deletions if item.get("deleted")),
+        "deleted_bytes": deleted_bytes,
+        "errors": errors,
+        "deletions": deletions,
+        "generated_at": _utc_now(),
+    }
+    cleanup_report_path = run_root / "outputs" / "disk-cleanup-execute.json"
+    _write_json(cleanup_report_path, cleanup_report)
+    _append_jsonl(events_path, {"time": _utc_now(), "event": "CleanupCompleted", "deleted_count": cleanup_report["deleted_count"], "error_count": len(errors)})
+    verdict = "PASS" if not errors else "FAIL"
+    payload = {
+        "workflow": WORKFLOW_NAME,
+        "runtime_kind": WORKFLOWPROGRAM_TARGET_RUNTIME_KIND,
+        "implementation_strategy": _strategy_payload(_implementation_strategy(spec)),
+        "implementation_profiles": _detect_profiles(spec),
+        "implementation_profile": "disk_cleanup",
+        "supported_modes": list(SUPPORTED_MODES),
+        "mode": mode,
+        "verdict": verdict,
+        "message": "Disk cleanup execution completed." if verdict == "PASS" else "Disk cleanup execution completed with errors.",
+        "target_root": str(target_root),
+        "run_root": str(run_root),
+        "scan_report": str(scan_report_path),
+        "cleanup_report": str(cleanup_report_path),
+        "candidate_count": len(candidates),
+        "selected_count": len(selected),
+        "deleted_count": cleanup_report["deleted_count"],
+        "deleted_bytes": deleted_bytes,
+        "errors": errors,
+        "plan": plan,
+        "capabilities": spec.get("generated_runtime_contract", {}).get("runtime_capabilities", []),
+    }
+    _write_json(run_root / "state.json", payload)
+    return payload
+
+
+def run_target_workflow(
+    target_root: Path,
+    mode: str = "dry-run",
+    scan_roots: list[Path] | None = None,
+    selection_file: Path | None = None,
+    confirm_cleanup: bool = False,
+    max_candidates: int = 1000,
+) -> dict:
+    target_root = target_root.resolve()
+    try:
+        spec = _load_spec(target_root)
+        plan = _execution_plan(spec)
+        strategy = _implementation_strategy(spec)
+        profiles = _declared_profiles(strategy)
+        if mode == "dry-run":
+            return {
+                "workflow": WORKFLOW_NAME,
+                "runtime_kind": WORKFLOWPROGRAM_TARGET_RUNTIME_KIND,
+                "implementation_strategy": _strategy_payload(strategy),
+                "implementation_profiles": profiles,
+                "supported_modes": list(SUPPORTED_MODES),
+                "target_root": str(target_root),
+                "mode": mode,
+                "verdict": "PASS",
+                "message": "Execution plan generated from the declared implementation strategy.",
+                "node_count": len(plan),
+                "plan": plan,
+                "capabilities": spec.get("generated_runtime_contract", {}).get("runtime_capabilities", []),
+            }
+        if strategy.get("kind") == "state_machine" and mode == "run":
+            return _run_state_machine(target_root, mode, plan, spec, strategy)
+        if strategy.get("kind") == "profile" and strategy.get("profile") == "disk_cleanup" and mode in {"scan", "execute"}:
+            return _run_disk_cleanup(
+                target_root=target_root,
+                mode=mode,
+                scan_roots=scan_roots or [],
+                selection_file=selection_file,
+                confirm_cleanup=confirm_cleanup,
+                max_candidates=max_candidates,
+                plan=plan,
+                spec=spec,
+            )
+        return {
+            "workflow": WORKFLOW_NAME,
+            "runtime_kind": WORKFLOWPROGRAM_TARGET_RUNTIME_KIND,
+            "implementation_strategy": _strategy_payload(strategy),
+            "implementation_profiles": profiles,
+            "supported_modes": list(SUPPORTED_MODES),
+            "target_root": str(target_root),
+            "mode": mode,
+            "verdict": "FAIL",
+            "message": f"Mode {mode} is not supported by the declared implementation strategy.",
+            "node_count": len(plan),
+            "plan": plan,
+            "capabilities": spec.get("generated_runtime_contract", {}).get("runtime_capabilities", []),
+        }
+    except Exception as exc:
+        return {
+            "workflow": WORKFLOW_NAME,
+            "runtime_kind": WORKFLOWPROGRAM_TARGET_RUNTIME_KIND,
+            "implementation_profiles": [],
+            "supported_modes": list(SUPPORTED_MODES),
+            "target_root": str(target_root),
+            "mode": mode,
+            "verdict": "FAIL",
+            "message": f"Unable to run target workflow: {type(exc).__name__}: {exc}",
+            "node_count": 0,
+            "plan": [],
+        }
 
 
 def main() -> int:
-    payload = {{
-        "workflow": "{spec_name}",
-        "status": "ready",
-        "runtime_root": str(Path(__file__).resolve().parent),
-    }}
+    payload = run_target_workflow(Path.cwd(), mode="dry-run")
     print(json.dumps(payload, indent=2, ensure_ascii=True))
-    return 0
+    return 0 if payload.get("verdict") == "PASS" else 1
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
-"""
+""".replace("__SPEC_NAME__", json.dumps(spec_name, ensure_ascii=True))
 
 
 def _target_runtime_validator(spec_name: str) -> str:
@@ -1767,15 +2669,34 @@ if __name__ == "__main__":
 """
 
 
-def _target_command_markdown(command_name: str, spec_name: str) -> str:
+def _target_command_markdown(command_name: str, spec_name: str, implementation_strategy: dict[str, Any]) -> str:
+    strategy_kind = str(implementation_strategy.get("kind", "state_machine"))
+    profile = str(implementation_strategy.get("profile", "") or "")
     return f"""---
 description: Run the generated target workflow {spec_name}
 ---
 
-Run this target workflow through its generated runtime wrapper.
+Run this target workflow through its generated spec-driven runtime wrapper.
+
+Default execution is a dry run. The actual execution surface is declared by `.workflowprogram/design/workflow-spec.yaml` at `generated_runtime_contract.implementation_strategy`.
+
+- Declared strategy: `{strategy_kind}`
+- Declared profile: `{profile or "none"}`
 
 ```bash
-python3 ".workflowprogram/runtime/workflow-entry.py" --target-root "$PWD"
+python ".workflowprogram/runtime/workflow-entry.py" --target-root "$PWD" --json
+```
+
+For generic state-machine workflows, run the declared node actions and write target-runtime evidence:
+
+```bash
+python ".workflowprogram/runtime/workflow-entry.py" --target-root "$PWD" --mode run --json
+```
+
+For explicitly declared local profiles, run the profile-specific safe mode first, review the report, then execute only with the profile's required guard inputs:
+
+```bash
+python ".workflowprogram/runtime/workflow-entry.py" --target-root "$PWD" --mode scan --json
 ```
 """
 
@@ -1894,6 +2815,7 @@ def _runtime_manifest(spec: dict[str, Any]) -> dict[str, Any]:
         "workflow_name": spec["meta"]["name"],
         "generated_at": iso_now(),
         "runtime_capabilities": spec["generated_runtime_contract"]["runtime_capabilities"],
+        "implementation_strategy": spec["generated_runtime_contract"].get("implementation_strategy", {}),
         "entry_script": spec["generated_runtime_contract"]["entry_script"],
         "runner_script": spec["generated_runtime_contract"]["runner_script"],
         "state_validator_script": spec["generated_runtime_contract"]["state_validator_script"],
@@ -1925,7 +2847,14 @@ def _build_candidate_bundle(run: RunContext, spec: dict[str, Any], draft_text: s
 
     for command in spec["registry"]["commands"]:
         command_path = candidate_root / command["file"]
-        write_text(command_path, _target_command_markdown(command["name"], spec_name))
+        write_text(
+            command_path,
+            _target_command_markdown(
+                command["name"],
+                spec_name,
+                spec["generated_runtime_contract"].get("implementation_strategy", {}),
+            ),
+        )
 
     for plugin in spec["registry"]["plugins"]:
         plugin_path = candidate_root / plugin["file"]
@@ -2234,6 +3163,36 @@ def _run_mutation_intent(
     existing_spec = _load_existing_spec(target_root_path)
     latest_run = _latest_prior_run(target_root_path, run_root)
     request = parse_user_arguments(user_arguments, target_root_path.name)
+    explicit_source_spec_path = _resolve_source_path(source_spec)
+    source_draft_path = _resolve_source_path(source_draft)
+    existing_target_spec_path = target_root_path / ".workflowprogram" / "design" / "workflow-spec.yaml"
+    source_spec_path = explicit_source_spec_path
+    design_source_mode = "accepted_spec"
+    if source_spec_path is None and require_existing_spec and existing_target_spec_path.is_file():
+        source_spec_path = existing_target_spec_path
+        design_source_mode = "existing_target_spec"
+
+    source_spec_for_clarification: dict[str, Any] | None = None
+    source_spec_load_error: str | None = None
+    if source_spec_path is not None and source_spec_path.is_file():
+        try:
+            loaded_spec = read_yaml(source_spec_path)
+            if isinstance(loaded_spec, dict):
+                source_spec_for_clarification = loaded_spec
+            else:
+                source_spec_load_error = "workflow-spec.yaml must be a YAML mapping"
+        except Exception as exc:
+            source_spec_load_error = str(exc)
+
+    clarification_evidence: dict[str, Any] | None = None
+    clarification_evidence_errors: list[str] = []
+    if intent == "develop":
+        raw_clarification = _clarification_evidence_from_spec(source_spec_for_clarification)
+        clarification_evidence, clarification_evidence_errors = _normalise_clarification_evidence(raw_clarification)
+        if source_spec_load_error:
+            clarification_evidence_errors.append(source_spec_load_error)
+    template_fallback_fixture = allow_template_fallback and _template_fallback_fixture_allowed()
+    effective_template_fallback = allow_template_fallback and (intent != "develop" or template_fallback_fixture)
     inherited_identity: dict[str, Any] = {}
     if require_existing_spec and existing_spec:
         inherited_identity = _inherit_existing_identity(request, existing_spec)
@@ -2265,20 +3224,28 @@ def _run_mutation_intent(
             }
     clarification_package: dict[str, Any] | None = None
     if intent == "develop":
-        blocking_questions = (
-            []
-            if run.confirmed
-            else _interactive_clarification_questions(request)
-        )
+        clarification_mode = "accepted-readback"
+        s1_clarification_evidence = clarification_evidence
+        if clarification_evidence is not None:
+            blocking_questions = []
+        elif template_fallback_fixture:
+            clarification_mode = "template-fallback-fixture"
+            s1_clarification_evidence = _template_fixture_clarification_evidence(request)
+            blocking_questions = []
+        else:
+            blocking_questions = _interactive_clarification_questions(request)
         clarification_paths = _write_clarification_package(
             run,
             request,
             latest_run,
             blocking_questions=blocking_questions,
-            mode="interactive-required" if blocking_questions else "direct-command",
+            mode="interactive-required" if blocking_questions else clarification_mode,
+            clarification_evidence=s1_clarification_evidence,
         )
         clarification_package = _load_clarification_package(clarification_paths)
         request_outputs["clarification_package"] = clarification_paths
+        request_outputs["clarification_evidence_errors"] = clarification_evidence_errors
+        request_outputs["template_fallback_fixture_enabled"] = template_fallback_fixture
         request_outputs["clarification_consumed"] = {
             "summary": clarification_package["open_questions"].get("summary"),
             "ready": clarification_package["design_readiness_report"].get("ready"),
@@ -2304,10 +3271,26 @@ def _run_mutation_intent(
                 team_plan=team_plan_outputs,
                 diagnostics=diagnostic_outputs,
             )
+            if source_spec_path is not None:
+                summary = (
+                    "Accepted workflow spec is missing complete requirement-logic clarification evidence. "
+                    "Provide meta.clarification with seven lens answers, at least two clarification rounds, "
+                    "and confirmed graph/file readback before generation."
+                )
+            elif allow_template_fallback and not template_fallback_fixture:
+                summary = (
+                    "Template fallback is restricted to regression fixtures. Provide accepted workflow-spec.yaml "
+                    "and workflow-spec.md with clarification evidence before generation."
+                )
+            else:
+                summary = (
+                    "Interactive clarification required. Answer the blocking questions, confirm the design readback, "
+                    "then rerun /wp-develop with an accepted workflow-spec.yaml and workflow-spec.md."
+                )
             return {
                 "intent": intent,
                 "verdict": "WARN",
-                "summary": "Interactive clarification required. Answer the blocking questions, confirm the design readback, then rerun /wp-develop with --confirmed.",
+                "summary": summary,
                 "run_root": run.run_root,
                 "clarification": clarification_package,
                 "team_plan": team_plan_outputs,
@@ -2371,16 +3354,7 @@ def _run_mutation_intent(
         outputs=existing_assets,
     )
 
-    explicit_source_spec_path = _resolve_source_path(source_spec)
-    source_draft_path = _resolve_source_path(source_draft)
-    existing_target_spec_path = target_root_path / ".workflowprogram" / "design" / "workflow-spec.yaml"
-    source_spec_path = explicit_source_spec_path
-    design_source_mode = "accepted_spec"
-    if source_spec_path is None and require_existing_spec and existing_target_spec_path.is_file():
-        source_spec_path = existing_target_spec_path
-        design_source_mode = "existing_target_spec"
-
-    if source_spec_path is None and not allow_template_fallback:
+    if source_spec_path is None and not effective_template_fallback:
         return _missing_design_input_result(
             run,
             intent,
@@ -2392,6 +3366,7 @@ def _run_mutation_intent(
                 "source_draft": source_draft or None,
                 "legacy_ai_evidence_supplied": bool(run.ai_evidence.strip()),
                 "allow_template_fallback": allow_template_fallback,
+                "template_fallback_fixture_enabled": template_fallback_fixture,
                 "applied": False,
             },
         )
@@ -2411,6 +3386,7 @@ def _run_mutation_intent(
                 "source_draft": source_draft or None,
                 "legacy_ai_evidence_supplied": bool(run.ai_evidence.strip()),
                 "allow_template_fallback": allow_template_fallback,
+                "template_fallback_fixture_enabled": template_fallback_fixture,
                 "applied": False,
             },
         )
@@ -2441,6 +3417,7 @@ def _run_mutation_intent(
                 "source_spec": str(source_spec_path) if source_spec_path else None,
                 "source_draft": str(source_draft_path) if source_draft_path else None,
                 "allow_template_fallback": allow_template_fallback,
+                "template_fallback_fixture_enabled": template_fallback_fixture,
                 "applied": False,
             },
         )

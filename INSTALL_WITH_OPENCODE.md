@@ -141,13 +141,16 @@ python3 /mnt/d/Code/WorkflowProgram-CN/opencode-v2/package/.workflowprogram/runt
 
 ## 安装后的 `/wp-develop` 使用约束
 
-`/wp-develop` 是创建或更新目标工作流的对话式入口。OpenCode 应先完成 S1 需求逻辑访谈，再执行 runtime：
+`/wp-develop` 是创建或更新目标工作流的对话式入口。OpenCode host/model 应先完成预运行时需求澄清和设计回读；这还不是 runtime S1。runtime S1 只有在 `workflow-entry.py develop` 启动并写出 `RUN_ROOT/outputs/stages/s1-clarify.json` 后才算进入：
 
 - 按 `purpose`、`object_model`、`process_model`、`decision_model`、`evidence_model`、`acceptance_model`、`boundary_model` 七个 logic lenses 澄清需求。
 - 回读 workflow graph、启用/禁用能力、目标 CLI command、OpenCode plugin hook 和将写入的文件。
 - 用户明确确认后，生成 accepted `workflow-spec.md` 和 `workflow-spec.yaml`，再运行 runtime。
 - 成功的 develop run 会留下 `RUN_ROOT/outputs/clarification/question-backlog.json` 和 `RUN_ROOT/outputs/clarification/requirement-logic-map.json`，并镜像到 `RUN_ROOT/outputs/stages/` 供 S5 校验。
 - 如果只问了泛问题或澄清轮次不足，`validate-workflow-draft.py` 会拒绝进入生成阶段。
+- project-local 安装时，runtime `--package-root` 应是当前项目根目录，不是 `.workflowprogram/package`；新版入口会把误传的 `<target>/.workflowprogram/package` 归一化回项目根。
+- 非 JSON 模式下 runtime 会输出 `[S1/6 clarify] ...` 这类阶段进度；脚本需要纯 JSON 时必须使用 `--json`。
+- 生成后的 target runtime 默认先做 spec-driven dry-run；实际运行方式必须由 `generated_runtime_contract.implementation_strategy` 声明。通用 workflow 使用 `state_machine` 策略执行节点状态与证据记录；需要领域副作用时必须声明受支持的 `profile`。不能把旧版 reachable/ready、dry-run-only placeholder，或缺少实现策略的 runtime 当作可用命令。
 
 ## 故障处理
 
@@ -197,3 +200,10 @@ python3 /mnt/d/Code/WorkflowProgram-CN/opencode-v2/package/.workflowprogram/runt
 - 删除历史 runs 必须显式指定策略，例如 `/wp-clean --runs --keep-last 20 --yes`
 - 不要删除 `.workflowprogram/design`、`.workflowprogram/package`、`.workflowprogram/runtime`、`.workflowprogram/managed-files.json`
 - bootstrap cache 清理使用 `package-deploy.py clean-bootstrap-cache --keep-last 2 --yes`，不要手工删除 active cache
+
+### Contract fingerprint drift
+
+- Project-local install records `contract_fingerprint` in `.workflowprogram/package/install-manifest.json`.
+- After install or upgrade, run `package-deploy.py status --mode project-local --target-root . --json`.
+- If `contract_drift` is `true`, report the warning and rerun `/wp-install` or `package-deploy.py install` from the current source package.
+- `/wp-doctor` and `package_contract_validator.py` also report contract drift; do not treat a matching `schema_version` alone as proof that the installed package is current.

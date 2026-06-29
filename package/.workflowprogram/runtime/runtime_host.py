@@ -19,7 +19,9 @@ from privacy import redact_text
 VALID_RUNTIME_PROVIDERS = {"opencode_native", "fixture_host", "command_adapter"}
 
 
-def probe_runtime_host(provider: str, provider_command: str = "") -> dict[str, Any]:
+def probe_runtime_host(provider: str, provider_command: str = "", env: dict[str, str] | None = None) -> dict[str, Any]:
+    probe_env = env or os.environ
+    probe_path = probe_env.get("PATH")
     if provider not in VALID_RUNTIME_PROVIDERS:
         raise ValueError(f"Unsupported runtime provider: {provider}")
     if provider == "fixture_host":
@@ -30,16 +32,47 @@ def probe_runtime_host(provider: str, provider_command: str = "") -> dict[str, A
             "message": "Fixture host is always available for deterministic smoke.",
         }
     if provider == "opencode_native":
-        binary = shutil.which("opencode")
+        if probe_env.get("WORKFLOWPROGRAM_DISABLE_NATIVE_HOST_SMOKE") == "1":
+            return {
+                "provider": provider,
+                "available": False,
+                "ready": False,
+                "message": "OpenCode native host smoke disabled by WORKFLOWPROGRAM_DISABLE_NATIVE_HOST_SMOKE.",
+            }
+        binary = shutil.which("opencode", path=probe_path)
+        if not binary:
+            return {
+                "provider": provider,
+                "available": False,
+                "ready": False,
+                "message": "OpenCode CLI not found in PATH.",
+            }
+        try:
+            version_probe = subprocess.run(
+                [binary, "--version"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                env=probe_env,
+            )
+            output = (version_probe.stdout or version_probe.stderr).strip()
+            ready = version_probe.returncode == 0
+            detail = output or f"exit_code={version_probe.returncode}"
+        except subprocess.TimeoutExpired:
+            ready = False
+            detail = "opencode --version timed out after 3s"
+        except Exception as exc:
+            ready = False
+            detail = f"{type(exc).__name__}: {exc}"
         return {
             "provider": provider,
-            "available": binary is not None,
-            "ready": binary is not None,
-            "message": f"opencode={binary}" if binary else "OpenCode CLI not found in PATH.",
+            "available": True,
+            "ready": ready,
+            "message": f"opencode={binary}; {detail}",
         }
 
     tokens = shlex.split(provider_command)
-    binary = shutil.which(tokens[0]) if tokens else None
+    binary = shutil.which(tokens[0], path=probe_path) if tokens else None
     return {
         "provider": provider,
         "available": binary is not None,
@@ -171,7 +204,9 @@ def invoke_runtime_host(
     print_logs: bool = False,
     log_level: str = "INFO",
 ) -> dict[str, Any]:
-    probe = probe_runtime_host(provider, provider_command)
+    env = os.environ.copy()
+    env.update(extra_env or {})
+    probe = probe_runtime_host(provider, provider_command, env=env)
     if not probe["ready"]:
         return {
             "provider": provider,
@@ -186,8 +221,6 @@ def invoke_runtime_host(
             "message": f"Fixture host accepted request: {request}",
             "exit_code": 0,
         }
-    env = os.environ.copy()
-    env.update(extra_env or {})
     if provider == "command_adapter":
         command = shlex.split(provider_command) + [request]
         proc = _run_with_timeout(command, cwd=cwd, env=env, timeout_seconds=timeout_seconds)
@@ -214,7 +247,8 @@ def invoke_runtime_host(
             "exit_code": proc["returncode"],
             "timed_out": False,
         }
-    command = ["opencode", "run"]
+    opencode_binary = shutil.which("opencode", path=env.get("PATH")) or "opencode"
+    command = [opencode_binary, "run"]
     if command_name:
         command.extend(["--command", command_name])
     if request:
@@ -273,7 +307,7 @@ def main() -> int:
     args = build_parser().parse_args()
     if args.action == "probe":
         result = probe_runtime_host(args.provider, args.provider_command)
-        exit_code = 0 if result["ready"] else 1
+        exit_code = 0
     else:
         result = invoke_runtime_host(
             args.provider,

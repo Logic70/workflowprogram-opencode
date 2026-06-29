@@ -47,6 +47,7 @@
 | PKG-11 | package 与 target 标识隔离 | 命令名、插件文件名、插件逻辑标识 | 不得与 target 命名策略冲突 | namespace_conflict |
 | PKG-12 | package agents 目录存在 | `project-local .opencode/agents/` 或 `global agents/` | 已安装 package 的 agents 目录必须存在 | package_structure |
 | PKG-13 | package agents 完整 | 已安装 agents 目录中的 `*.md` | v1 必需 agent 集必须齐全 | package_contract |
+| PKG-14 | install manifest contract fingerprint | `.workflowprogram/package/install-manifest.json` | installed package `contract_fingerprint` must match the current runtime contract fingerprint | package_contract |
 | INT-02 | 入口暴露策略一致 | README 与 mutating command docs | `/wp-orchestrate` 必须被描述为自然语言推荐入口，直接 `/wp-*` 必须被描述为专家入口 | intent_contract |
 | CHG-01 | 受控变更命令文档一致 | `/wp-hotfix`、`/wp-iterate`、`/wp-evolve` | 既有工作流修改命令必须说明 controlled change policy 且 runtime invocation 带确认门禁 | intent_contract |
 | DOC-01 | README 入口与变更策略一致 | `README.md` | README 必须说明 natural-language entry、controlled change policy 和语义授权边界 | intent_contract |
@@ -78,6 +79,7 @@
 | TGT-07 | target plugin 仅在 spec 要求时检查 | `.opencode/plugins/*` | spec 未要求则不得强制失败 | bundle_policy |
 | TGT-08 | target plugin 标识隔离 | target plugin 文件名、逻辑标识 | 若生成 target plugin，不得与 package plugin 冲突 | namespace_conflict |
 | TGT-09 | runtime wrapper 文件存在 | `.workflowprogram/runtime/*` | wrapper 必需文件齐全 | bundle_structure |
+| TGT-12 | target runtime 不是旧 placeholder | `.workflowprogram/runtime/workflow-entry.py`、`.workflowprogram/runtime/workflow-runner.py`、`.workflowprogram/runtime/runtime-manifest.json` | runtime wrapper 必须声明 `WORKFLOWPROGRAM_TARGET_RUNTIME_KIND=spec-driven-v1`，runner 必须暴露 `run_target_workflow`、`IMPLEMENTATION_STRATEGY_KINDS` 和 state-machine runner；spec 与 manifest 必须声明一致的 `generated_runtime_contract.implementation_strategy`，不得只返回 reachable/ready/dry-run-ready 占位响应 | bundle_policy |
 
 ## 6. Run-State Validator 检查项
 
@@ -98,6 +100,7 @@
 | RUN-13 | 变更运行保留设计源 | `RUN_ROOT/workflow-spec.md`、`RUN_ROOT/workflow-spec.yaml` | mutating run 必须保留 accepted design artifact | evidence_missing |
 | RUN-14 | 目标设计与运行设计一致 | target design + RUN_ROOT design | target design artifact 必须与本次 accepted design hash 一致 | bundle_mismatch |
 | RUN-15 | 设计血缘证据存在 | `workflow-spec.yaml.design_refs` + `outputs/stages/*` | declared design refs 必须能在 RUN_ROOT 中找到 | evidence_missing |
+| RUN-16 | stage contract evidence | `RUN_ROOT/outputs/stage-contract.json` + `events.jsonl` | `StageCompleted` events must match the declared intent `stage_sequence` and current `contract_fingerprint` | schema_contract |
 | CHG-01 | 受控变更证据通过 | `outputs/change-policy/*`、`outputs/stages/s3-change-policy.json` | hotfix/iterate/evolve 必须有 passing change-policy evidence | evidence_missing |
 
 ## 7. Smoke Harness 检查项
@@ -118,6 +121,8 @@
 | ID | 检查项 | 输入 | 规则 | 失败分类 |
 |---|---|---|---|---|
 | INT-01 | intent contract 完整 | commands、runtime intent、handler、spec flow | 不允许存在 command/runtime/spec flow 悬空项 | intent_contract |
+| INT-03 | intent stage sequence contract | `PRODUCT_INTENT_CONTRACT` | every intent must declare a non-empty unique `stage_sequence` with purpose text | intent_contract |
+| INT-04 | representative stage sequence separation | develop/validate/audit/orchestrate contracts | representative intents must not share one fixed hard-coded sequence | intent_contract |
 | AGT-01 | package agent role schema 合法 | `.opencode/agents/*.md` | 必需 role 元数据存在且取值合法 | agent_contract |
 | AGT-02 | team plan 可解析 | `RUN_ROOT/outputs/team-plan.json` | 若存在则阶段、角色、输入、输出、fan-in 策略完整；不存在不阻断 core PASS | orchestration |
 | AGT-03 | legacy AI evidence 不作为成功门禁 | `context.json`、`state.json` | `--ai-evidence` 若存在只能作为 legacy 诊断字段，不能替代 `workflow-spec.md`、clarification handoff 或 accepted `workflow-spec.yaml` | orchestration |
@@ -131,6 +136,7 @@
 | MIG-01 | schema version 存在 | spec/manifest/run-state/install manifest | 版本字段必须存在且兼容 | schema_contract |
 | APP-01 | managed apply lock/rollback 存在 | apply evidence | 变更型 intent 必须具备 lock 与恢复证据 | apply_recovery |
 | TGT-10 | target OpenCode 资产必须由 spec 声明 | `.opencode/commands/*`、`.opencode/plugins/*`、`workflow-spec.yaml` | 未在 `workflow-spec.yaml` registry 中声明的 target command/plugin 不得出现在 generated target bundle | bundle_policy |
+| TGT-12 | target runtime 不是旧 placeholder | `.workflowprogram/runtime/workflow-entry.py`、`.workflowprogram/runtime/workflow-runner.py`、`.workflowprogram/runtime/runtime-manifest.json` | 生成的目标 runtime 必须包含可执行 runner 契约和显式 implementation strategy；旧 placeholder marker、dry-run-only runner、spec/manifest strategy 不一致必须失败 | bundle_policy |
 | ERR-01 | error code 合法 | runtime/validator/doctor/smoke reports | 失败必须包含稳定 error code 与 remediation | error_taxonomy |
 | SEC-01 | 证据脱敏 | logs/reports/events | 不得泄露 token/API key/敏感环境变量 | privacy |
 | GBI-01 | bootstrap manifest 合法 | global bootstrap manifest | 必须记录 global root、cache root、cache package root 和命令清单 | bootstrap_contract |

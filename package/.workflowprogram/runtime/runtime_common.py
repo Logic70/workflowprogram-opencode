@@ -22,12 +22,21 @@ PACKAGE_COMMAND_PREFIX = "wp-"
 PACKAGE_PLUGIN_FILE = "workflowprogram.ts"
 PACKAGE_PLUGIN_ID = "workflowprogram-package-bridge"
 SCHEMA_VERSION = "opencode-v2.1"
+CONTRACT_SOURCE_VERSION = "runtime-contract.v1"
+STAGE_CONTRACT_VERSION = "stage-contract.v1"
 VALID_RUNTIME_CAPABILITIES = (
     "state_transitions",
     "run_state_validation",
     "target_command_delivery",
     "target_plugin_bridge",
     "node_loop_execution",
+)
+VALID_IMPLEMENTATION_STRATEGY_KINDS = (
+    "state_machine",
+    "profile",
+)
+VALID_IMPLEMENTATION_PROFILES = (
+    "disk_cleanup",
 )
 LOOP_EVENT_TYPES = (
     "LoopStart",
@@ -39,60 +48,106 @@ LOOP_EVENT_TYPES = (
 )
 BOOTSTRAP_COMMANDS = ("wp-install", "wp-status", "wp-upgrade", "wp-uninstall")
 BOOTSTRAP_MANIFEST_PATH = ".workflowprogram/bootstrap/bootstrap-manifest.json"
+
+
+def _stage(slot: str, stage_id: str, purpose: str, *, terminal: bool = False) -> dict[str, Any]:
+    return {"slot": slot, "id": stage_id, "purpose": purpose, "terminal": terminal}
+
+
+MUTATING_STAGE_SEQUENCE = [
+    _stage("S1", "clarify", "Normalize request and verify accepted requirement-logic evidence."),
+    _stage("S2", "context", "Collect package, target, host, and existing workflow context."),
+    _stage("S3", "design", "Consume and validate the accepted workflow-spec.yaml design contract."),
+    _stage("S4", "generate", "Generate the target bundle and apply it through managed writes."),
+    _stage("S5", "validate", "Run layered validation and S5 judge checks."),
+    _stage("S6", "lessons", "Record lessons and terminal run evidence.", terminal=True),
+]
+VALIDATE_STAGE_SEQUENCE = [
+    _stage("S5", "validate", "Run layered validation for the current package and target workflow.", terminal=True),
+]
+PREFLIGHT_STAGE_SEQUENCE = [
+    _stage("S1", "preflight-request", "Capture preflight request and diagnostics."),
+    _stage("S2", "preflight-context", "Inspect package and target workflow readiness."),
+    _stage("S5", "preflight-validate", "Run readiness validation.", terminal=True),
+]
+AUDIT_STAGE_SEQUENCE = [
+    _stage("S1", "audit-request", "Capture audit request and diagnostics."),
+    _stage("S2", "audit-context", "Inspect package and target workflow evidence."),
+    _stage("S5", "audit-validate", "Run audit validation."),
+    _stage("S6", "audit-summary", "Emit read-only audit summary.", terminal=True),
+]
+SHIP_STAGE_SEQUENCE = [
+    _stage("S1", "ship-request", "Capture ship request and diagnostics."),
+    _stage("S2", "ship-context", "Confirm a complete target workflow exists."),
+    _stage("S5", "ship-validate", "Run final ship readiness validation."),
+    _stage("S6", "ship-summary", "Emit ship readiness decision.", terminal=True),
+]
+ORCHESTRATE_STAGE_SEQUENCE = [
+    _stage("S1", "orchestrate-route", "Route natural-language request to an explicit product intent.", terminal=True),
+]
 PRODUCT_INTENT_CONTRACT: dict[str, dict[str, Any]] = {
     "develop": {
         "command": "wp-develop",
         "mutating": True,
         "requires_existing_target": False,
         "spec_flow": True,
+        "stage_sequence": MUTATING_STAGE_SEQUENCE,
     },
     "validate": {
         "command": "wp-validate",
         "mutating": False,
         "requires_existing_target": False,
         "spec_flow": True,
+        "stage_sequence": VALIDATE_STAGE_SEQUENCE,
     },
     "preflight": {
         "command": "wp-preflight",
         "mutating": False,
         "requires_existing_target": False,
         "spec_flow": True,
+        "stage_sequence": PREFLIGHT_STAGE_SEQUENCE,
     },
     "hotfix": {
         "command": "wp-hotfix",
         "mutating": True,
         "requires_existing_target": True,
         "spec_flow": True,
+        "stage_sequence": MUTATING_STAGE_SEQUENCE,
     },
     "iterate": {
         "command": "wp-iterate",
         "mutating": True,
         "requires_existing_target": True,
         "spec_flow": True,
+        "stage_sequence": MUTATING_STAGE_SEQUENCE,
     },
     "ship": {
         "command": "wp-ship",
         "mutating": False,
         "requires_existing_target": True,
         "spec_flow": True,
+        "stage_sequence": SHIP_STAGE_SEQUENCE,
     },
     "audit": {
         "command": "wp-audit",
         "mutating": False,
         "requires_existing_target": False,
         "spec_flow": True,
+        "stage_sequence": AUDIT_STAGE_SEQUENCE,
     },
     "evolve": {
         "command": "wp-evolve",
         "mutating": True,
         "requires_existing_target": True,
         "spec_flow": True,
+        "stage_sequence": MUTATING_STAGE_SEQUENCE,
     },
     "orchestrate": {
         "command": "wp-orchestrate",
         "mutating": False,
         "requires_existing_target": False,
         "spec_flow": False,
+        "stage_sequence": ORCHESTRATE_STAGE_SEQUENCE,
     },
 }
 SUPPORTED_PACKAGE_INTENTS = tuple(PRODUCT_INTENT_CONTRACT)
@@ -132,6 +187,33 @@ MANDATORY_RUNTIME_FILES = (
 MANDATORY_TARGET_FILES = MANDATORY_DESIGN_FILES + MANDATORY_RUNTIME_FILES + (
     ".workflowprogram/managed-files.json",
 )
+
+
+def stage_sequence_for_intent(intent: str) -> list[dict[str, Any]]:
+    contract = PRODUCT_INTENT_CONTRACT.get(intent, {})
+    sequence = contract.get("stage_sequence", [])
+    return [dict(stage) for stage in sequence if isinstance(stage, dict)]
+
+
+def contract_fingerprint_payload() -> dict[str, Any]:
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "contract_source_version": CONTRACT_SOURCE_VERSION,
+        "stage_contract_version": STAGE_CONTRACT_VERSION,
+        "failure_kinds": list(FAILURE_KINDS),
+        "valid_runtime_capabilities": list(VALID_RUNTIME_CAPABILITIES),
+        "valid_implementation_strategy_kinds": list(VALID_IMPLEMENTATION_STRATEGY_KINDS),
+        "valid_implementation_profiles": list(VALID_IMPLEMENTATION_PROFILES),
+        "mandatory_design_files": list(MANDATORY_DESIGN_FILES),
+        "mandatory_runtime_files": list(MANDATORY_RUNTIME_FILES),
+        "mandatory_target_files": list(MANDATORY_TARGET_FILES),
+        "product_intent_contract": PRODUCT_INTENT_CONTRACT,
+    }
+
+
+def contract_fingerprint() -> str:
+    payload = json.dumps(contract_fingerprint_payload(), sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return sha256(payload.encode("utf-8")).hexdigest()
 
 
 def assess_target_workflow(target_root: Path) -> dict[str, Any]:

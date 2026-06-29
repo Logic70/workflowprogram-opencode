@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -19,7 +20,13 @@ VALIDATE = PACKAGE_ROOT / ".workflowprogram" / "runtime" / "validate-change-poli
 PKG_VALIDATOR = PACKAGE_ROOT / ".workflowprogram" / "runtime" / "validators" / "package_contract_validator.py"
 
 
-def run_entry(intent: str, target: Path, args: list[str], expect_code: int = 0) -> dict[str, Any]:
+def run_entry(
+    intent: str,
+    target: Path,
+    args: list[str],
+    expect_code: int = 0,
+    env: dict[str, str] | None = None,
+) -> dict[str, Any]:
     command = [
         sys.executable,
         str(ENTRY),
@@ -31,7 +38,10 @@ def run_entry(intent: str, target: Path, args: list[str], expect_code: int = 0) 
         *args,
         "--json",
     ]
-    completed = subprocess.run(command, cwd=str(ROOT), text=True, capture_output=True)
+    process_env = os.environ.copy()
+    if env:
+        process_env.update(env)
+    completed = subprocess.run(command, cwd=str(ROOT), text=True, capture_output=True, env=process_env)
     if completed.returncode != expect_code:
         raise AssertionError(
             f"expected exit {expect_code}, got {completed.returncode}\nSTDOUT:\n{completed.stdout}\nSTDERR:\n{completed.stderr}"
@@ -49,6 +59,10 @@ def create_target_workflow(target: Path) -> dict[str, Any]:
             "--confirmed",
             "--allow-template-fallback",
         ],
+        env={
+            "OPENCODE_CONFIG_DIR": str(target / ".test-opencode-config"),
+            "WORKFLOWPROGRAM_ALLOW_TEMPLATE_FALLBACK_FIXTURE": "1",
+        },
     )
 
 

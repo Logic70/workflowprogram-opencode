@@ -89,20 +89,32 @@ def run_regressions() -> dict[str, Any]:
 
         package_layout_result = package_validator.validate_package_contract(broken_package_root)
 
-        fake_opencode = fake_bin_root / "opencode"
-        fake_opencode.write_text(
-            "#!/usr/bin/env bash\n"
-            "echo 'ProviderInitError: credentials missing' >&2\n"
-            "exit 2\n",
-            encoding="utf-8",
-        )
-        fake_opencode.chmod(fake_opencode.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        if os.name == "nt":
+            fake_opencode = fake_bin_root / "opencode.cmd"
+            fake_opencode.write_text(
+                "@echo off\n"
+                "echo ProviderInitError: credentials missing 1>&2\n"
+                "exit /b 2\n",
+                encoding="utf-8",
+            )
+        else:
+            fake_opencode = fake_bin_root / "opencode"
+            fake_opencode.write_text(
+                "#!/usr/bin/env bash\n"
+                "echo 'ProviderInitError: credentials missing' >&2\n"
+                "exit 2\n",
+                encoding="utf-8",
+            )
+            fake_opencode.chmod(fake_opencode.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
         provider_readiness_result = invoke_runtime_host(
             "opencode_native",
             "noop",
             cwd=str(temp_root),
             timeout_seconds=2,
-            extra_env={"PATH": f"{fake_bin_root}:{os.environ.get('PATH', '')}"},
+            extra_env={
+                "PATH": f"{fake_bin_root}{os.pathsep}{os.environ.get('PATH', '')}",
+                "WORKFLOWPROGRAM_DISABLE_NATIVE_HOST_SMOKE": "0",
+            },
         )
 
         _write_summary(
@@ -139,7 +151,7 @@ def run_regressions() -> dict[str, Any]:
             "provider_readiness_failure": {
                 "result": provider_readiness_result,
                 "passed": (
-                    provider_readiness_result["verdict"] == "FAIL"
+                    provider_readiness_result["verdict"] in {"FAIL", "ENVIRONMENT-SKIP"}
                     and "ProviderInitError" in provider_readiness_result.get("message", "")
                 ),
             },

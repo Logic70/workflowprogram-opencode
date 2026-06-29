@@ -23,7 +23,10 @@ from runtime_common import (  # noqa: E402
     PRODUCT_INTENT_CONTRACT,
     REQUIRED_PACKAGE_AGENTS,
     REQUIRED_PACKAGE_COMMANDS,
+    STAGE_CONTRACT_VERSION,
+    contract_fingerprint,
     detect_package_layout,
+    stage_sequence_for_intent,
 )
 from error_codes import code_for, remediation_for  # noqa: E402
 
@@ -95,6 +98,13 @@ def validate_package_contract(package_root: Path) -> dict[str, Any]:
     checks.append(_build_check("PKG-02", opencode_json.is_file(), f"opencode_json={opencode_json}", "package_structure"))
     checks.append(_build_check("PKG-03", commands_dir.is_dir(), f"commands_dir={commands_dir}", "package_structure"))
     checks.append(_build_check("PKG-04", plugin_file.is_file(), f"plugin_file={plugin_file}", "package_structure"))
+
+    install_manifest: dict[str, Any] | None = None
+    if layout.install_manifest.exists():
+        try:
+            install_manifest = _load_json(layout.install_manifest)
+        except Exception as exc:
+            checks.append(_build_check("PKG-14", False, f"install_manifest unreadable: {exc}", "package_contract"))
 
     command_files = sorted(commands_dir.glob("*.md")) if commands_dir.is_dir() else []
     command_stems = [path.stem for path in command_files]
@@ -277,6 +287,52 @@ def validate_package_contract(package_root: Path) -> dict[str, Any]:
         )
     )
 
+    stage_contract_ok = True
+    stage_details: list[str] = []
+    stage_signatures: dict[str, tuple[tuple[str, str], ...]] = {}
+    for intent in PRODUCT_INTENT_CONTRACT:
+        sequence = stage_sequence_for_intent(intent)
+        signature = tuple((str(stage.get("slot", "")), str(stage.get("id", ""))) for stage in sequence)
+        stage_signatures[intent] = signature
+        valid_sequence = (
+            bool(sequence)
+            and all(stage.get("slot") and stage.get("id") and stage.get("purpose") for stage in sequence)
+            and len(signature) == len(set(signature))
+        )
+        if not valid_sequence:
+            stage_contract_ok = False
+        stage_details.append(f"{intent}:{list(signature)}")
+    checks.append(
+        _build_check(
+            "INT-03",
+            stage_contract_ok,
+            f"stage_contract_version={STAGE_CONTRACT_VERSION}; sequences={stage_details}",
+            "intent_contract",
+        )
+    )
+    representative_intents = ("develop", "validate", "audit", "orchestrate")
+    representative_sequences = {stage_signatures.get(intent, tuple()) for intent in representative_intents}
+    checks.append(
+        _build_check(
+            "INT-04",
+            len(representative_sequences) == len(representative_intents),
+            f"representative_sequences={{{', '.join(f'{intent}: {stage_signatures.get(intent, tuple())}' for intent in representative_intents)}}}",
+            "intent_contract",
+        )
+    )
+
+    if install_manifest is not None:
+        manifest_fingerprint = install_manifest.get("contract_fingerprint")
+        current_fingerprint = contract_fingerprint()
+        checks.append(
+            _build_check(
+                "PKG-14",
+                manifest_fingerprint == current_fingerprint,
+                f"manifest_contract_fingerprint={manifest_fingerprint}; current_contract_fingerprint={current_fingerprint}",
+                "package_contract",
+            )
+        )
+
     entry_strategy_missing: list[str] = []
     controlled_change_missing: list[str] = []
     for command_name in ENTRY_STRATEGY_COMMANDS:
@@ -332,6 +388,7 @@ def validate_package_contract(package_root: Path) -> dict[str, Any]:
         "verdict": verdict,
         "checks": checks,
         "exit_code": 0 if verdict == "PASS" else 1,
+        "contract_fingerprint": contract_fingerprint(),
         "metadata_files_present": [str(path) for path in metadata_files if path.exists()],
         "install_manifest": str(layout.install_manifest) if layout.install_manifest.exists() else None,
     }

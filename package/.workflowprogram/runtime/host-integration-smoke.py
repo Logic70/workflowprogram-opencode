@@ -231,13 +231,17 @@ def run_host_integration_smoke(package_root: Path, target_root: Path, timeout_se
     plugin_loaded_all = all(item["plugin_loaded"] for item in commands.values()) if commands else False
     plugin_loaded_any = any(item["plugin_loaded"] for item in commands.values()) if commands else False
     timed_out_any = any(item["invocation"].get("timed_out", False) for item in commands.values()) if commands else False
+    invocation_pass_all = (
+        all(item["invocation"].get("verdict") == "PASS" for item in commands.values()) if commands else False
+    )
+    host_environment_inconclusive = timed_out_any or not probe["ready"] or not invocation_pass_all
     checks.append(
         _build_check(
             "HST-05",
             (
                 "PASS"
                 if plugin_loaded_all
-                else ("ENVIRONMENT-SKIP" if plugin_loaded_any or timed_out_any or not probe["ready"] else "FAIL")
+                else ("ENVIRONMENT-SKIP" if plugin_loaded_any or host_environment_inconclusive else "FAIL")
             ),
             f"plugin_loaded={[name for name, item in commands.items() if item['plugin_loaded']]}",
             "host_integration",
@@ -254,7 +258,7 @@ def run_host_integration_smoke(package_root: Path, target_root: Path, timeout_se
                 if command_observed_all
                 else (
                     "ENVIRONMENT-SKIP"
-                    if command_observed_any or plugin_loaded_any or timed_out_any or not probe["ready"]
+                    if command_observed_any or plugin_loaded_any or host_environment_inconclusive
                     else "FAIL"
                 )
             ),

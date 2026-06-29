@@ -29,6 +29,22 @@ DESIGN_REF_PATH_KEYS = (
     "acceptance_tests",
     "traceability_matrix",
 )
+READBACK_CONFIRMATION_KEYS = (
+    "nodes_confirmed",
+    "edges_confirmed",
+    "shared_context_confirmed",
+    "enabled_capabilities_confirmed",
+    "disabled_capabilities_confirmed",
+    "files_to_write_confirmed",
+)
+READBACK_CONFIRMATION_ALIASES = {
+    "nodes_confirmed": ("nodes_confirmed", "nodes"),
+    "edges_confirmed": ("edges_confirmed", "edges"),
+    "shared_context_confirmed": ("shared_context_confirmed", "shared_context"),
+    "enabled_capabilities_confirmed": ("enabled_capabilities_confirmed", "enabled_capabilities"),
+    "disabled_capabilities_confirmed": ("disabled_capabilities_confirmed", "disabled_capabilities"),
+    "files_to_write_confirmed": ("files_to_write_confirmed", "files_to_write", "file_plan"),
+}
 
 
 def _load_json(path: Path) -> dict[str, Any]:
@@ -68,6 +84,20 @@ def _load_jsonl(path: Path) -> list[dict[str, Any]]:
     return entries
 
 
+def _normalise_readback_confirmation(evidence: dict[str, Any]) -> dict[str, bool]:
+    raw = evidence.get("readback_confirmation")
+    if not isinstance(raw, dict):
+        raw = evidence.get("readback_confirmations")
+    if not isinstance(raw, dict):
+        raw = evidence.get("readback")
+    if not isinstance(raw, dict):
+        raw = {}
+    return {
+        key: any(raw.get(alias) is True for alias in READBACK_CONFIRMATION_ALIASES[key])
+        for key in READBACK_CONFIRMATION_KEYS
+    }
+
+
 def _safe_stage_ref(path_text: str, *, node_design: bool = False) -> bool:
     cleaned = path_text.strip().replace("\\", "/")
     if not cleaned or cleaned.startswith("/") or cleaned.startswith("~") or "//" in cleaned:
@@ -80,6 +110,12 @@ def _safe_stage_ref(path_text: str, *, node_design: bool = False) -> bool:
 
 def _add_check(checks: list[dict[str, Any]], name: str, status: str, detail: str, source: str) -> None:
     checks.append({"name": name, "status": status, "detail": detail, "source": source})
+
+
+def _answer_text(value: Any) -> str:
+    if isinstance(value, dict):
+        return str(value.get("answer") or value.get("accepted_answer") or value.get("summary") or "").strip()
+    return str(value or "").strip()
 
 
 def _requirement_ids(path: Path) -> list[str]:
@@ -298,16 +334,33 @@ def _add_requirement_logic_checks(checks: list[dict[str, Any]], run_root: Path, 
         "acceptance_model",
         "boundary_model",
     }
-    lens_names = (
-        set(logic_map.get("logic_lenses", {}).keys())
-        if isinstance(logic_map.get("logic_lenses"), dict)
-        else set()
-    )
+    logic_lenses = logic_map.get("logic_lenses", {}) if isinstance(logic_map.get("logic_lenses"), dict) else {}
+    lens_names = set(logic_lenses.keys())
+    answered_lenses = {
+        lens
+        for lens in required_lenses
+        if isinstance(logic_lenses.get(lens), dict) and _answer_text(logic_lenses.get(lens))
+    }
     _add_check(
         checks,
         "requirement_logic_lenses_complete",
         "PASS" if required_lenses.issubset(lens_names) else "FAIL",
         f"lenses={sorted(lens_names)}",
+        "outputs/stages/requirement-logic-map.json",
+    )
+    backlog_items = backlog.get("items", []) if isinstance(backlog.get("items"), list) else []
+    backlog_answered_lenses = {
+        str(item.get("lens", "")).strip()
+        for item in backlog_items
+        if isinstance(item, dict)
+        and str(item.get("status", "")).strip() == "answered"
+        and _answer_text(item)
+    }
+    _add_check(
+        checks,
+        "requirement_logic_answers_present",
+        "PASS" if required_lenses.issubset(answered_lenses) and required_lenses.issubset(backlog_answered_lenses) else "FAIL",
+        f"logic_map_answered={sorted(answered_lenses)}; backlog_answered={sorted(backlog_answered_lenses)}",
         "outputs/stages/requirement-logic-map.json",
     )
     _add_check(
@@ -316,9 +369,9 @@ def _add_requirement_logic_checks(checks: list[dict[str, Any]], run_root: Path, 
         "PASS"
         if questions.get("method") == "requirement-logic-interview"
         and isinstance(backlog.get("items"), list)
-        and len(backlog.get("items", [])) >= 7
+        and len(backlog_items) >= 7
         else "FAIL",
-        f"method={questions.get('method')}; backlog_size={len(backlog.get('items', [])) if isinstance(backlog.get('items'), list) else 0}",
+        f"method={questions.get('method')}; backlog_size={len(backlog_items)}",
         "outputs/stages/question-backlog.json",
     )
     review_roles = challenge.get("review_roles", []) if isinstance(challenge.get("review_roles"), list) else []
@@ -348,6 +401,19 @@ def _add_requirement_logic_checks(checks: list[dict[str, Any]], run_root: Path, 
         "outputs/stages/clarification-handoff.json",
     )
     if readiness.get("ready") is True:
+        readback_confirmation = _normalise_readback_confirmation(evidence)
+        readback_items_confirmed = all(readback_confirmation.get(key) is True for key in READBACK_CONFIRMATION_KEYS)
+        try:
+            clarification_rounds = int(evidence.get("clarification_rounds", 0) or 0)
+        except (TypeError, ValueError):
+            clarification_rounds = 0
+        _add_check(
+            checks,
+            "requirement_logic_readback_confirmed",
+            "PASS" if evidence.get("readback_confirmed") is True and readback_items_confirmed and clarification_rounds >= 2 else "FAIL",
+            f"rounds={clarification_rounds}; readback_confirmed={evidence.get('readback_confirmed')}; items={readback_confirmation}",
+            "outputs/stages/clarification-evidence.json",
+        )
         _add_check(
             checks,
             "requirement_logic_confirmed_ready",
@@ -356,6 +422,9 @@ def _add_requirement_logic_checks(checks: list[dict[str, Any]], run_root: Path, 
             and evidence.get("logic_map_ready") is True
             and evidence.get("s2_handoff_ready") is True
             and evidence.get("s3_handoff_ready") is True
+            and required_lenses.issubset(answered_lenses)
+            and readback_items_confirmed
+            and clarification_rounds >= 2
             else "FAIL",
             f"readback_confirmed={evidence.get('readback_confirmed')}",
             "outputs/stages/clarification-evidence.json",
